@@ -227,6 +227,8 @@ from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
 from .engine.decision import DecisionEngine
 from .engine.image_gen import ImageGenEngine
+from .engine.music_gen import MusicGenEngine
+from .music_gen.registry import music_available
 from .engine_pool import (
     CLAUDE_DESKTOP_TIER_FAMILY,
     EnginePool,
@@ -284,6 +286,7 @@ class EngineType(Enum):
     RERANKER = "reranker"
     DECISION = "decision"
     IMAGE = "image"
+    MUSIC = "audio_music"
 
 
 @dataclass
@@ -844,6 +847,12 @@ if _importlib_util.find_spec("mflux") is not None:
     from .api.image_routes import router as image_router
 
     app.include_router(image_router, dependencies=[Depends(verify_inference_api_key)])
+
+# Include music-generation routes only when tiktoken (omlx[music]) is installed.
+if music_available():
+    from .api.music_routes import router as music_router
+
+    app.include_router(music_router, dependencies=[Depends(verify_inference_api_key)])
 
 # Include audio routes only when mlx-audio is installed.
 # audio_routes.py itself only imports fastapi/stdlib at module level, so it
@@ -1664,6 +1673,13 @@ async def get_engine(
                     detail=f"Model '{model_id}' is not an image-generation model. "
                     f"{_suggest_endpoint_for_engine(engine)}",
                 )
+        elif engine_type == EngineType.MUSIC:
+            if not isinstance(engine, MusicGenEngine):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Model '{model_id}' is not a music-generation model. "
+                    f"{_suggest_endpoint_for_engine(engine)}",
+                )
         elif engine_type == EngineType.LLM:
             # #507: non-LLM engines (STT/TTS/STS/Embedding/Reranker) previously
             # fell through and crashed on `engine.model_type` with an unhandled
@@ -1719,6 +1735,8 @@ def _suggest_endpoint_for_engine(engine: object) -> str:
         return "Use /v1/systemone for decision models."
     if isinstance(engine, ImageGenEngine):
         return "Use /v1/images/generations for image-generation models."
+    if isinstance(engine, MusicGenEngine):
+        return "Use /v1/audio/music for music-generation models."
     return "Use the model's dedicated endpoint (see /v1/models)."
 
 

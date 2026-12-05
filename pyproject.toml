@@ -149,6 +149,10 @@ image = [
     # mflux pins mlx<0.33, compatible with the mlx==0.32.4 pin above.
     "mflux==0.24.0",
 ]
+music = [
+    # Text-to-music (YuE2): tokenizer for the checkpoint's qwen.tiktoken.
+    "tiktoken>=0.7.0",
+]
 modelscope = [
     "modelscope>=1.28.0",
 ]

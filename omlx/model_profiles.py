@@ -134,6 +134,8 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "image_default_size",
         "image_a8",
         "image_step_cache",
+        # Music models: quantization changes residency; explicit per model.
+        "music_quantize",
     }
 )
 

@@ -346,6 +346,7 @@
                 image_default_size: '',
                 image_a8: 'on',
                 image_step_cache: 'off',
+                music_quantize: '',
             },
             savingModelSettings: false,
             settingsApply: { open: false, mode: 'optimal', phase: 'input', recipeText: '', result: null, candidates: null, error: '' },
@@ -2397,6 +2398,7 @@
                     image_default_size: s.image_default_size || '',
                     image_a8: s.image_a8 === false ? 'off' : 'on',
                     image_step_cache: s.image_step_cache ? 'on' : 'off',
+                    music_quantize: s.music_quantize || '',
                 };
             },
 
@@ -3852,6 +3854,9 @@
                         image_a8: ms.image_a8 !== 'off',
                         image_step_cache: ms.image_step_cache === 'on',
                     });
+                }
+                if (this.selectedModel?.model_type === 'audio_music') {
+                    payload.music_quantize = ms.music_quantize || null;
                 }
                 return payload;
             },

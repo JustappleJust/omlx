@@ -54,6 +54,7 @@ from .engine.splash import (
 from .engine.sts import STSEngine
 from .engine.stt import STTEngine
 from .engine.image_gen import ImageGenEngine
+from .engine.music_gen import MusicGenEngine
 from .engine.transformers_engine import (
     TRANSFORMERS_ENGINE,
     transformers_engine_problem,
@@ -364,6 +365,7 @@ class EngineEntry:
         "audio_sts",
         "decision",
         "image",
+        "audio_music",
     ]  # Model type
     engine_type: Literal[
         "batched",
@@ -376,6 +378,7 @@ class EngineEntry:
         "audio_sts",
         "decision",
         "image",
+        "audio_music",
     ]  # Engine type to use
     estimated_size: int  # Pre-calculated from safetensors (bytes)
     text_only_size: int = 0  # Language-only estimate for VLM checkpoints (0 = n/a)
@@ -412,6 +415,7 @@ class EngineEntry:
         | STSEngine
         | TTSEngine
         | ImageGenEngine
+        | MusicGenEngine
         | None
     ) = None  # Loaded engine instance
     last_access: float = 0.0  # Latest load/acquire/release for LRU and TTL
@@ -1345,6 +1349,8 @@ class EnginePool:
         if entry is not None and entry.engine_type == "image":
             add("image_quantize", data.get("image_quantize"))
             add("image_a8", data.get("image_a8") is not False)
+        if entry is not None and entry.engine_type == "audio_music":
+            add("music_quantize", data.get("music_quantize"))
 
         # Load-time model variants. Dependent fields only matter when their
         # feature is active; stale draft paths or tuning defaults must not
@@ -1732,7 +1738,24 @@ class EnginePool:
         "audio_sts": "audio_sts",
         "decision": "decision",
         "image": "image",
+        "audio_music": "audio_music",
     }
+
+    @staticmethod
+    def _music_quantize_setting(settings: object | None) -> str:
+        """Resolve the per-model music quantization ("bf16", "ar8" or "int8")."""
+        from .music_gen import DEFAULT_MUSIC_QUANTIZE
+
+        return (settings.music_quantize if settings else None) or DEFAULT_MUSIC_QUANTIZE
+
+    def refresh_music_estimate(self, entry: EngineEntry, settings: object | None) -> None:
+        """Re-estimate a music model's footprint for its quantization setting."""
+        from .model_discovery import estimate_music_model_size
+
+        entry.estimated_size = estimate_music_model_size(
+            Path(entry.model_path), self._music_quantize_setting(settings)
+        )
+        entry.actual_size = None
 
     @staticmethod
     def _image_quantize_setting(settings: object | None) -> int | None:
@@ -1782,6 +1805,8 @@ class EnginePool:
             settings = settings_manager.get_settings(model_id)
             if entry.engine_type == "image" and settings.image_quantize is not None:
                 self.refresh_image_estimate(entry, settings)
+            if entry.engine_type == "audio_music" and settings.music_quantize is not None:
+                self.refresh_music_estimate(entry, settings)
             if settings.model_type_override:
                 entry.model_type = settings.model_type_override
                 entry.engine_type = self._MODEL_TYPE_TO_ENGINE.get(
@@ -2929,6 +2954,7 @@ class EnginePool:
         | STSEngine
         | TTSEngine
         | ImageGenEngine
+        | MusicGenEngine
     ):
         """
         Get or load engine for the specified model.
@@ -4574,6 +4600,11 @@ class EnginePool:
                                 getattr(model_settings, "image_step_cache", False)
                             ),
                         },
+                    )
+                elif entry.engine_type == "audio_music":
+                    engine = MusicGenEngine(
+                        model_name=entry.model_path,
+                        quantize=self._music_quantize_setting(model_settings),
                     )
                 elif entry.engine_type == "audio_sts":
                     engine = STSEngine(

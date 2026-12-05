@@ -1,0 +1,154 @@
+<div x-show="tab === 'music'" x-cloak class="flex-grow" x-data='musicPlayground({{ api_key | tojson }})'>
+    <main class="max-w-[100rem] w-full mx-auto px-4 sm:px-6 py-6 grid gap-6 lg:grid-cols-[26rem_minmax(0,1fr)]">
+        <section class="space-y-4">
+            <div class="rounded-2xl border border-neutral-200 p-4 space-y-3">
+                <label class="block text-xs font-medium text-neutral-500">{{ t('images.model') }}</label>
+                <div x-show="modelsLoading" class="text-sm text-neutral-400">{{ t('images.loading_models') }}</div>
+                <div x-show="!modelsLoading && !models.length" class="text-sm text-neutral-500">{{ t('media.music.no_models') }}</div>
+                <select x-show="models.length" x-model="modelId"
+                        class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm text-neutral-900">
+                    <template x-for="m in models" :key="m.id">
+                        <option :value="m.id" x-text="m.id"></option>
+                    </template>
+                </select>
+                <p class="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">{{ t('media.music.license') }}</p>
+            </div>
+
+            <div class="rounded-2xl border border-neutral-200 p-4 space-y-3">
+                <label class="block text-xs font-medium text-neutral-500">{{ t('media.music.style') }}</label>
+                <textarea x-model="style" rows="2" placeholder="{{ t('media.music.style_placeholder') }}"
+                          class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm text-neutral-900 resize-y"></textarea>
+                <label class="block text-xs font-medium text-neutral-500">{{ t('media.music.lyrics') }}</label>
+                <textarea x-model="lyrics" rows="10" @keydown.meta.enter="submit()" @keydown.ctrl.enter="submit()"
+                          placeholder="{{ t('media.music.lyrics_placeholder') }}"
+                          class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm text-neutral-900 font-mono resize-y"></textarea>
+                <div>
+                    <span class="block text-xs font-medium text-neutral-500 mb-1">{{ t('media.music.cot') }}</span>
+                    <div class="segmented segmented--sm w-full">
+                        <button type="button" class="segmented__item flex-1" :class="cot === 'full' && 'segmented__item--active'" @click="cot = 'full'">{{ t('media.music.cot.full') }}</button>
+                        <button type="button" class="segmented__item flex-1" :class="cot === 'melody' && 'segmented__item--active'" @click="cot = 'melody'">{{ t('media.music.cot.melody') }}</button>
+                        <button type="button" class="segmented__item flex-1" :class="cot === 'off' && 'segmented__item--active'" @click="cot = 'off'">{{ t('media.music.cot.off') }}</button>
+                    </div>
+                    <p class="text-xs text-neutral-400 mt-1">{{ t('media.music.cot_hint') }}</p>
+                </div>
+            </div>
+
+            <div class="rounded-2xl border border-neutral-200">
+                <button type="button" @click="showAdvanced = !showAdvanced"
+                        class="w-full px-4 py-3 flex items-center justify-between text-xs font-medium text-neutral-500">
+                    {{ t('images.advanced') }}
+                    <i data-lucide="chevron-down" class="w-4 h-4 transition-transform" :class="showAdvanced && 'rotate-180'"></i>
+                </button>
+                <div x-show="showAdvanced" x-cloak class="px-4 pb-4 space-y-3">
+                    <div class="grid grid-cols-3 gap-3">
+                        <label class="block">
+                            <span class="block text-xs text-neutral-500 mb-1">{{ t('media.music.max_seconds') }}</span>
+                            <input type="number" min="1" max="360" x-model="maxSeconds" placeholder="{{ t('media.music.auto') }}"
+                                   class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm">
+                        </label>
+                        <label class="block">
+                            <span class="block text-xs text-neutral-500 mb-1">{{ t('media.music.ode_steps') }}</span>
+                            <input type="number" min="1" max="128" x-model="odeSteps" placeholder="32"
+                                   class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm">
+                        </label>
+                        <label class="block">
+                            <span class="block text-xs text-neutral-500 mb-1">{{ t('media.music.cfg') }}</span>
+                            <input type="number" min="0" max="20" step="0.01" x-model="cfgScale" placeholder="{{ t('media.music.auto') }}"
+                                   class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm">
+                        </label>
+                    </div>
+                    <div>
+                        <span class="block text-xs text-neutral-500 mb-1">{{ t('images.seed') }}</span>
+                        <div class="flex items-center gap-2">
+                            <input type="number" min="0" x-model="seed" placeholder="{{ t('images.seed_random') }}"
+                                   class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm">
+                            <button type="button" @click="dice()" title="{{ t('images.seed_dice') }}"
+                                    class="p-2 rounded-lg border border-neutral-200 text-neutral-600">
+                                <i data-lucide="dices" class="w-4 h-4"></i>
+                            </button>
+                        </div>
+                    </div>
+                    <div x-show="cot !== 'off'">
+                        <div class="flex items-center justify-between mb-1">
+                            <span class="text-xs text-neutral-500">{{ t('media.music.score') }}</span>
+                            <button type="button" x-show="score" @click="score = ''" class="text-xs text-neutral-500 hover:text-neutral-900">{{ t('media.music.score_clear') }}</button>
+                        </div>
+                        <textarea x-model="score" rows="8" placeholder="{{ t('media.music.score_placeholder') }}"
+                                  class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-xs text-neutral-900 font-mono resize-y"></textarea>
+                        <p class="text-xs text-neutral-400 mt-1">{{ t('media.music.score_hint') }}</p>
+                    </div>
+                </div>
+            </div>
+
+            <div class="space-y-2 lg:sticky lg:bottom-0 z-10 bg-white rounded-2xl lg:border lg:border-neutral-200 lg:shadow-sm lg:p-3">
+                <button x-show="!running" type="button" @click="submit()" :disabled="!canSubmit"
+                        class="w-full px-4 py-3 rounded-full bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 flex items-center justify-center gap-2">
+                    <i data-lucide="music" class="w-4 h-4"></i>
+                    <span x-text="score && cot !== 'off' ? window.t('media.music.run_score') : window.t('media.music.run')"></span>
+                </button>
+                <button x-show="running" x-cloak type="button" @click="cancel()"
+                        class="w-full px-4 py-3 rounded-full border border-neutral-300 bg-white text-sm font-medium text-neutral-800 hover:bg-neutral-50 flex items-center justify-center gap-2">
+                    <i data-lucide="square" class="w-4 h-4"></i>{{ t('images.cancel') }}
+                </button>
+                <p class="text-center text-xs text-neutral-400">{{ t('images.shortcut') }}</p>
+                <div x-show="error" x-cloak class="text-xs rounded-xl px-3 py-2 bg-red-50 text-red-700 border border-red-200" x-text="error"></div>
+            </div>
+        </section>
+
+        <section class="space-y-4 min-w-0">
+            <div class="rounded-2xl border border-neutral-200 p-4">
+                <div x-show="running" class="max-w-md mx-auto py-12 text-center">
+                    <div class="text-sm text-neutral-700 mb-3" x-text="progressText"></div>
+                    <div class="h-2 rounded-full bg-neutral-200 overflow-hidden">
+                        <div class="h-full bg-neutral-900 transition-all duration-500" :style="`width: ${progressPct}%`"></div>
+                    </div>
+                    <div class="text-xs text-neutral-500 mt-2" x-text="elapsed.toFixed(1) + ' s'"></div>
+                </div>
+                <div x-show="!running && !current" class="text-sm text-neutral-400 py-16 text-center">
+                    <i data-lucide="music" class="w-10 h-10 mx-auto mb-3"></i>
+                    {{ t('media.music.empty') }}
+                </div>
+                <template x-if="!running && current">
+                    <div class="space-y-3">
+                        <audio controls :src="current.url" class="w-full"></audio>
+                        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-neutral-500">
+                            <span x-text="current.model"></span>
+                            <span x-text="window.t('images.meta.seed') + ' ' + current.seed"></span>
+                            <span x-text="current.seconds.toFixed(1) + ' s ' + window.t('media.music.audio')"></span>
+                            <span x-text="current.elapsed.toFixed(1) + ' s ' + window.t('media.music.took')"></span>
+                            <div class="ml-auto flex items-center gap-1">
+                                <button type="button" @click="useScore(current)" :title="window.t('media.music.use_score')" class="p-2 rounded-lg hover:bg-neutral-100 text-neutral-600"><i data-lucide="rotate-ccw" class="w-4 h-4"></i></button>
+                                <button type="button" @click="downloadScore(current)" :title="window.t('media.music.download_score')" class="p-2 rounded-lg hover:bg-neutral-100 text-neutral-600"><i data-lucide="file-music" class="w-4 h-4"></i></button>
+                                <button type="button" @click="downloadResult(current)" :title="window.t('images.action.download')" class="p-2 rounded-lg hover:bg-neutral-100 text-neutral-600"><i data-lucide="download" class="w-4 h-4"></i></button>
+                            </div>
+                        </div>
+                        <details x-show="current.score" class="rounded-xl border border-neutral-200">
+                            <summary class="px-3 py-2 text-xs font-medium text-neutral-600 cursor-pointer">{{ t('media.music.score') }}</summary>
+                            <pre class="px-3 pb-3 text-xs text-neutral-700 whitespace-pre-wrap max-h-80 overflow-y-auto" x-text="current.score"></pre>
+                        </details>
+                    </div>
+                </template>
+            </div>
+
+            <div class="rounded-2xl border border-neutral-200 p-4">
+                <h2 class="text-sm font-semibold text-neutral-800 mb-3">
+                    {{ t('media.results') }} <span class="text-neutral-400 font-normal" x-text="results.length"></span>
+                </h2>
+                <div x-show="!results.length" class="text-xs text-neutral-400 py-6 text-center">{{ t('media.results_empty') }}</div>
+                <div class="space-y-2">
+                    <template x-for="item in results" :key="item.id">
+                        <div @click="current = item" :class="current && current.id === item.id ? 'ring-2 ring-neutral-900' : ''"
+                             class="rounded-xl border border-neutral-200 px-3 py-2 flex items-center gap-3 cursor-pointer hover:bg-neutral-50">
+                            <i data-lucide="music" class="w-4 h-4 text-neutral-500 flex-shrink-0"></i>
+                            <span class="text-sm text-neutral-800 truncate" x-text="item.style"></span>
+                            <span class="ml-auto text-xs text-neutral-500 flex-shrink-0" x-text="item.seconds.toFixed(1) + ' s · ' + item.seed"></span>
+                            <button type="button" @click.stop="removeResult(item); if (current && current.id === item.id) current = null"
+                                    :title="window.t('images.action.delete')" class="p-1 rounded-lg hover:bg-neutral-100"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                        </div>
+                    </template>
+                </div>
+                <p class="text-xs text-neutral-400 mt-3">{{ t('media.session_hint') }}</p>
+            </div>
+        </section>
+    </main>
+</div>

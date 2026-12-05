@@ -47,12 +47,13 @@ def wav_bytes_to_pcm_frames(wav_bytes: bytes) -> tuple[int, int, int, bytes]:
 
 
 
-def audio_to_wav_bytes(audio_array, sample_rate: int) -> bytes:
+def audio_to_wav_bytes(audio_array, sample_rate: int, channels: int = 1) -> bytes:
     """Convert a float32 audio array to 16-bit PCM WAV bytes.
 
     Args:
         audio_array: numpy or mlx array of float32 samples in [-1, 1]
         sample_rate: audio sample rate in Hz
+        channels: 1 for mono; otherwise audio_array is [samples, channels]
 
     Returns:
         WAV-encoded bytes (RIFF header + PCM data)
@@ -67,7 +68,7 @@ def audio_to_wav_bytes(audio_array, sample_rate: int) -> bytes:
                 audio_array = audio_array.astype(mx.float32)
         audio_array = np.array(audio_array)
 
-    # Flatten to 1-D (mono)
+    # Flatten to 1-D (mono, or interleaved [samples, channels])
     audio_array = audio_array.flatten()
 
     # Clip to [-1, 1] then convert to int16
@@ -76,7 +77,7 @@ def audio_to_wav_bytes(audio_array, sample_rate: int) -> bytes:
 
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
+        wf.setnchannels(channels)
         wf.setsampwidth(2)  # 16-bit
         wf.setframerate(sample_rate)
         wf.writeframes(audio_int16.tobytes())

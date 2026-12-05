@@ -365,6 +365,18 @@
                                 <option value="audio_sts">{{ t('modal.model_settings.model_type_audio_sts') }}</option>
                                 <option value="decision">{{ t('modal.model_settings.model_type_decision') }}</option>
                                 <option value="image">{{ t('modal.model_settings.model_type_image') }}</option>
+                                <option value="audio_music">{{ t('modal.model_settings.model_type_audio_music') }}</option>
+                            </select>
+                        </label>
+                        <label class="{{ ms_row }}" x-show="selectedModel?.model_type === 'audio_music'" x-cloak>
+                            <span class="min-w-0">
+                                <span class="block {{ ms_row_label }}">{{ t('modal.model_settings.music_quantize') }}</span>
+                                <span class="{{ ms_row_hint }}">{{ t('modal.model_settings.music_quantize_hint') }}</span>
+                            </span>
+                            <select x-model="modelSettings.music_quantize" class="{{ ms_field_short }}">
+                                <option value="">{{ t('modal.model_settings.music_quantize_default') }}</option>
+                                <option value="ar8">{{ t('modal.model_settings.music_quantize_ar8') }}</option>
+                                <option value="int8">{{ t('modal.model_settings.music_quantize_int8') }}</option>
                             </select>
                         </label>
                         <!-- Image generation: load-time quantization and request defaults -->

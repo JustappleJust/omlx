@@ -552,6 +552,7 @@ class ModelSettingsRequest(BaseModel):
     image_default_size: str | None = None
     image_a8: bool | None = None
     image_step_cache: bool | None = None
+    music_quantize: Literal["bf16", "ar8", "int8"] | None = None
 
     @field_validator("image_quantize")
     @classmethod
@@ -3247,6 +3248,7 @@ async def update_model_settings(
             "audio_sts",
             "decision",
             "image",
+            "audio_music",
         }
         # Treat empty string as None (auto-detect)
         override_value = request.model_type_override or None
@@ -3270,6 +3272,16 @@ async def update_model_settings(
                     status_code=400,
                     detail="No supported image-generation pipeline found in this model",
                 )
+        if override_value == "audio_music":
+            from pathlib import Path
+
+            from ..music_gen.registry import is_music_model_dir
+
+            if not is_music_model_dir(Path(entry.model_path)):
+                raise HTTPException(
+                    status_code=400,
+                    detail="No supported music-generation model found in this folder",
+                )
         current_settings.model_type_override = override_value
         # Update engine pool entry type immediately
         type_to_engine = {
@@ -3282,6 +3294,7 @@ async def update_model_settings(
             "audio_sts": "audio_sts",
             "decision": "decision",
             "image": "image",
+            "audio_music": "audio_music",
         }
         if override_value:
             entry.model_type = override_value
@@ -3797,6 +3810,9 @@ async def update_model_settings(
         current_settings.image_a8 = request.image_a8
     if "image_step_cache" in sent:
         current_settings.image_step_cache = bool(request.image_step_cache)
+    if "music_quantize" in sent:
+        current_settings.music_quantize = request.music_quantize
+        engine_pool.refresh_music_estimate(entry, current_settings)
 
     if is_diffusion_model:
         _sanitize_diffusion_model_settings(current_settings)

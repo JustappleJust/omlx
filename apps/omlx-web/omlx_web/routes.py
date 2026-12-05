@@ -164,16 +164,22 @@ async def chat_page(request: Request, is_admin: bool = Depends(require_admin)):
     return templates.TemplateResponse(request, "chat.html", {"api_key": api_key or ""})
 
 
-@router.get("/images", response_class=HTMLResponse)
-async def images_page(request: Request, is_admin: bool = Depends(require_admin)):
-    """Render the image-generation playground (generate and edit).
+@router.get("/media", response_class=HTMLResponse)
+async def media_page(request: Request, is_admin: bool = Depends(require_admin)):
+    """Render the media playground: image, speech and music tabs.
 
     Like the chat page, the main API key is injected so the page can call
-    the OpenAI-compatible ``/v1/images/*`` endpoints directly.
+    the OpenAI-compatible ``/v1/images/*`` and ``/v1/audio/*`` endpoints directly.
     """
     _sync_locale()
     api_key = _host.main_api_key()
-    return templates.TemplateResponse(request, "images.html", {"api_key": api_key or ""})
+    return templates.TemplateResponse(request, "media.html", {"api_key": api_key or ""})
+
+
+@router.get("/images")
+async def images_page():
+    """The image playground moved to the media page's image tab."""
+    return RedirectResponse(url="/admin/media?tab=image", status_code=308)
 
 
 @router.get("/static/{path:path}")

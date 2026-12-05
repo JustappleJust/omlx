@@ -27,17 +27,18 @@ from typing import Literal
 from transformers.utils.chat_template_utils import render_jinja_template
 
 from . import gguf
+from .music_gen.registry import is_music_component_dir, is_music_model_dir
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 
 logger = logging.getLogger(__name__)
 
 ModelType = Literal[
     "llm", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision",
-    "image",
+    "image", "audio_music",
 ]
 EngineType = Literal[
     "batched", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision",
-    "image",
+    "image", "audio_music",
 ]
 
 
@@ -48,6 +49,20 @@ def _is_image_model_dir(path: Path) -> bool:
     except Exception:  # pragma: no cover - defensive
         return False
     return is_image_model_dir(path)
+
+
+def estimate_music_model_size(model_path: Path, quantize: str | None = None) -> int:
+    """Resident weights (after load-time quantization) + the longest song's peak."""
+    from .music_gen import DEFAULT_MUSIC_QUANTIZE
+    from .music_gen.registry import find_adapter
+
+    adapter = find_adapter(model_path)
+    if adapter is None:
+        raise ValueError(f"Not a music model: {model_path}")
+    weights = adapter.estimate_weight_bytes(model_path, quantize or DEFAULT_MUSIC_QUANTIZE)
+    if weights <= 0:
+        raise ValueError(f"No model weights found in {model_path}")
+    return weights + adapter.estimate_run_bytes(model_path)
 
 
 def estimate_image_model_size(model_path: Path, quantize: int | None = None) -> int:
@@ -778,6 +793,8 @@ def detect_model_type(model_path: Path) -> ModelType:
     """
     if _is_image_model_dir(model_path):
         return "image"
+    if is_music_model_dir(model_path):
+        return "audio_music"
 
     config_path = model_path / "config.json"
     if not config_path.exists():
@@ -1325,7 +1342,7 @@ def _is_model_dir(path: Path) -> bool:
     Image-generation models (diffusers layout) have no root config.json but a
     model_index.json recognised by an image adapter.
     """
-    if _is_adapter_dir(path):
+    if _is_adapter_dir(path) or is_music_component_dir(path):
         return False
     return (path / "config.json").exists() or _is_image_model_dir(path)
 
@@ -1855,6 +1872,13 @@ def _register_model(
                     f"{model_dir} — likely an interrupted download."
                 )
                 return
+        if model_type == "audio_music":
+            from .music_gen.registry import find_adapter as find_music_adapter
+
+            reason = find_music_adapter(model_dir).incomplete_reason(model_dir)
+            if reason:
+                logger.warning(f"Skipping incomplete music model '{model_id}': {reason}")
+                return
         if model_type == "embedding":
             engine_type: EngineType = "embedding"
         elif model_type == "reranker":
@@ -1871,13 +1895,16 @@ def _register_model(
             engine_type = "decision"
         elif model_type == "image":
             engine_type = "image"
+        elif model_type == "audio_music":
+            engine_type = "audio_music"
         else:
             engine_type = "batched"
-        estimated_size = (
-            estimate_image_model_size(model_dir)
-            if model_type == "image"
-            else estimate_model_size(model_dir)
-        )
+        if model_type == "image":
+            estimated_size = estimate_image_model_size(model_dir)
+        elif model_type == "audio_music":
+            estimated_size = estimate_music_model_size(model_dir)
+        else:
+            estimated_size = estimate_model_size(model_dir)
         text_only_size = (
             estimate_text_only_model_size(model_dir) if model_type == "vlm" else 0
         )
