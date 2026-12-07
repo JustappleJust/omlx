@@ -102,6 +102,7 @@ temp/
 .mlx_cache/
 
 # Build artifacts
+/omlx/native/bin/macos-vision
 packaging/_wheels/
 packaging/_export/
 packaging/_build/

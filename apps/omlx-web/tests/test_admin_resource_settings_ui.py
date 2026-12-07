@@ -65,6 +65,46 @@ const source = fs.readFileSync('omlx_web/static/js/dashboard.js', 'utf8');
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_vision_setting_loads_availability_but_only_posts_enabled():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for dashboard behavior tests")
+    script = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const source = fs.readFileSync('omlx_web/static/js/dashboard.js', 'utf8');
+const requests = [];
+const context = {
+    localStorage: {getItem: () => null},
+    THEME_STORAGE_KEY: 'theme', ENHANCED_READABILITY_KEY: 'readability',
+    window: {t: key => key}, navigator: {language: 'en'}, document: {}, console,
+    fetch: async (path, options) => {
+        requests.push({path, ...options});
+        return {ok: true, json: async () => ({integrations: {
+            macos_vision_available: true, macos_vision_enabled: true,
+        }})};
+    },
+};
+(async () => {
+    const state = vm.runInNewContext(source + '\n dashboard;', context)();
+    assert.equal(state.globalSettings.integrations.macos_vision_enabled, false);
+    await state.loadGlobalSettings();
+    assert.equal(state.globalSettings.integrations.macos_vision_available, true);
+    assert.equal(state.globalSettings.integrations.macos_vision_enabled, true);
+    state.globalSettings.integrations.macos_vision_enabled = false;
+    assert.equal(await state.saveIntegrationSettings(), '');
+    const [, saved] = requests;
+    assert.deepEqual([saved.path, saved.method], ['/admin/api/global-settings', 'POST']);
+    const payload = JSON.parse(saved.body);
+    assert.equal(payload.macos_vision_enabled, false);
+    assert.equal('macos_vision_available' in payload, false);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, "-e", script], cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_settings_section_anchor_does_not_outlive_its_tab():
     node = shutil.which("node")
     if node is None:

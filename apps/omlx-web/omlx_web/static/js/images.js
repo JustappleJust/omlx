@@ -91,6 +91,7 @@
             seed: '',
             lockSeed: false,
             n: 1,
+            backgroundLimit: '',
             outputFormat: 'png',
             stepCache: false,
             strength: 1.0,
@@ -129,7 +130,7 @@
                 window.addEventListener('paste', (e) => this.onPaste(e));
                 this.$watch('modelId', () => this.onModelChange());
                 ['prompt', 'negativePrompt', 'aspect', 'resolution', 'customSize', 'width', 'height',
-                 'n', 'outputFormat', 'mode'].forEach((k) => this.$watch(k, () => this.saveForm()));
+                 'n', 'backgroundLimit', 'outputFormat', 'mode'].forEach((k) => this.$watch(k, () => this.saveForm()));
                 // Icons inside x-for / x-if content are rendered after init.
                 ['items', 'references', 'current', 'lightbox', 'mode', 'running']
                     .forEach((k) => this.$watch(k, () => this.$nextTick(() => window.lucide && window.lucide.createIcons())));
@@ -141,7 +142,8 @@
                 const keep = {
                     prompt: this.prompt, negativePrompt: this.negativePrompt, aspect: this.aspect,
                     resolution: this.resolution, customSize: this.customSize, width: this.width,
-                    height: this.height, n: this.n, outputFormat: this.outputFormat, mode: this.mode,
+                    height: this.height, n: this.n, backgroundLimit: this.backgroundLimit,
+                    outputFormat: this.outputFormat, mode: this.mode,
                 };
                 localStorage.setItem(FORM_STORAGE_KEY, JSON.stringify(keep));
             },
@@ -202,6 +204,15 @@
             get canEdit() {
                 return !!this.caps.edit;
             },
+            get editOnly() {
+                return this.caps.generate === false;
+            },
+            get editing() {
+                return this.canEdit && (this.editOnly || this.mode === 'edit');
+            },
+            get backgroundRemoval() {
+                return !!this.caps.background_removal;
+            },
             get maxRefs() {
                 return this.caps.max_references || 0;
             },
@@ -218,7 +229,7 @@
                 }
                 this.steps = null;
                 this.guidance = null;
-                this.recomputeSize();
+                if (!this.backgroundRemoval) this.recomputeSize();
             },
 
             // ---- size -----------------------------------------------------
@@ -260,12 +271,17 @@
                     }
                     await this.addReferenceBlob(f, f.name);
                 }
-                if (files.length && this.canEdit) this.mode = 'edit';
+                if (files.length && this.canEdit && !this.editOnly) this.mode = 'edit';
             },
             async addReferenceBlob(blob, name) {
                 const url = URL.createObjectURL(blob);
                 try {
                     const { w, h } = await loadImageSize(url);
+                    if (this.backgroundRemoval && this.references.length >= this.maxRefs) {
+                        URL.revokeObjectURL(url);
+                        this.error = t('images.error.max_refs', { n: this.maxRefs });
+                        return;
+                    }
                     this.references.push({ id: crypto.randomUUID(), blob, url, w, h, name: name || 'image' });
                 } catch (e) {
                     URL.revokeObjectURL(url);
@@ -399,13 +415,22 @@
             },
 
             // ---- run ------------------------------------------------------
+            get validBackgroundLimit() {
+                const n = Number(this.backgroundLimit);
+                return this.backgroundLimit === '' || (/^\d+$/.test(this.backgroundLimit) && Number.isSafeInteger(n) && n > 0);
+            },
             get canSubmit() {
-                if (!this.model || this.running || !this.prompt.trim()) return false;
-                if (this.mode === 'edit' && !this.references.length) return false;
-                return true;
+                if (!this.model || this.running) return false;
+                if (this.backgroundRemoval) return this.editing && this.references.length === 1 && this.validBackgroundLimit;
+                return !!this.prompt.trim() && (!this.editing || this.references.length > 0);
             },
 
             buildFields() {
+                if (this.backgroundRemoval) {
+                    const f = { model: this.modelId, output_format: 'png' };
+                    if (this.backgroundLimit !== '') f.n = Number(this.backgroundLimit);
+                    return f;
+                }
                 const f = {
                     model: this.modelId,
                     prompt: this.prompt.trim(),
@@ -425,16 +450,19 @@
 
             async submit() {
                 if (!this.canSubmit) return;
+                const backgroundRemoval = this.backgroundRemoval;
+                const mode = this.editing ? 'edit' : 'generate';
+                const fields = this.buildFields();
                 this.error = '';
                 this.running = true;
-                this.progress = { done: 0, total: (this.steps || this.defaults.steps || 0) * this.n, phase: 'queue' };
-                const started = performance.now();
-                this.elapsed = 0;
-                this._timer = setInterval(() => { this.elapsed = (performance.now() - started) / 1000; }, 100);
-                this._poll = setInterval(() => this.pollProgress(), 700);
+                if (!backgroundRemoval) {
+                    this.progress = { done: 0, total: (this.steps || this.defaults.steps || 0) * this.n, phase: 'queue' };
+                    const started = performance.now();
+                    this.elapsed = 0;
+                    this._timer = setInterval(() => { this.elapsed = (performance.now() - started) / 1000; }, 100);
+                    this._poll = setInterval(() => this.pollProgress(), 700);
+                }
                 this._abort = new AbortController();
-                const fields = this.buildFields();
-                const mode = this.mode;
                 try {
                     let resp;
                     if (mode === 'edit') {
@@ -442,8 +470,13 @@
                         for (const [k, v] of Object.entries(fields)) {
                             fd.append(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
                         }
-                        this.references.forEach((r, i) => fd.append('image[]', r.blob, r.name || `ref${i}.png`));
-                        if (this.mask && this.caps.mask) fd.append('mask', this.mask.blob, 'mask.png');
+                        if (backgroundRemoval) {
+                            const [r] = this.references;
+                            fd.append('image', r.blob, r.name);
+                        } else {
+                            this.references.forEach((r, i) => fd.append('image[]', r.blob, r.name || `ref${i}.png`));
+                            if (this.mask && this.caps.mask) fd.append('mask', this.mask.blob, 'mask.png');
+                        }
                         resp = await fetch('/v1/images/edits', {
                             method: 'POST', headers: this.headers(), body: fd, signal: this._abort.signal,
                         });
@@ -460,8 +493,8 @@
                         const msg = body?.error?.message || body?.detail || resp.statusText;
                         throw new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
                     }
-                    await this.storeResults(body, fields, mode);
-                    if (!this.lockSeed) this.seed = '';
+                    await this.storeResults(body, fields, mode, backgroundRemoval);
+                    if (!backgroundRemoval && !this.lockSeed) this.seed = '';
                 } catch (e) {
                     if (e.name === 'AbortError') this.error = t('images.status.cancelled');
                     else this.error = e.message || String(e);
@@ -514,29 +547,45 @@
                 return t('images.status.step', { done: p.done, total: p.total });
             },
 
-            async storeResults(body, fields, mode) {
-                const mime = `image/${body.output_format || fields.output_format}`;
+            async storeResults(body, fields, mode, backgroundRemoval) {
+                const data = body.data || [];
+                if (backgroundRemoval && !data.length) {
+                    this.error = t('images.background_removal.empty');
+                    return;
+                }
+                const format = body.output_format || fields.output_format;
                 const [w, h] = (body.size || `${this.width}x${this.height}`).split('x').map(Number);
                 const created = Date.now();
-                const perImage = body.usage ? body.usage.seconds / Math.max(1, (body.data || []).length) : null;
+                const perImage = body.usage ? body.usage.seconds / Math.max(1, data.length) : null;
                 const added = [];
-                for (const [i, d] of (body.data || []).entries()) {
+                for (const [i, d] of data.entries()) {
+                    const blob = b64ToBlob(d.b64_json, `image/${format}`);
+                    let size = { w, h };
+                    if (backgroundRemoval) {
+                        const url = URL.createObjectURL(blob);
+                        try {
+                            size = await loadImageSize(url);
+                        } finally {
+                            URL.revokeObjectURL(url);
+                        }
+                    }
                     const item = {
                         id: `${created}-${i}-${Math.random().toString(36).slice(2, 8)}`,
                         created,
                         model: fields.model,
                         mode,
-                        prompt: fields.prompt,
+                        background_removal: backgroundRemoval ? { limit: String(fields.n ?? '') } : null,
+                        prompt: fields.prompt || '',
                         negative_prompt: fields.negative_prompt || '',
                         seed: d.seed,
-                        width: w,
-                        height: h,
+                        width: size.w,
+                        height: size.h,
                         steps: body.usage?.steps,
                         guidance: fields.guidance ?? null,
                         seconds: perImage,
-                        format: body.output_format || fields.output_format,
-                        references: mode === 'edit' ? this.references.length : 0,
-                        blob: b64ToBlob(d.b64_json, mime),
+                        format,
+                        references: backgroundRemoval ? 1 : (mode === 'edit' ? this.references.length : 0),
+                        blob,
                     };
                     await dbTx('readwrite', (s) => s.put(item));
                     added.push(item);
@@ -579,11 +628,16 @@
             download(item) {
                 const a = document.createElement('a');
                 a.href = this.url(item);
-                a.download = `omlx-${item.model}-${item.seed}.${item.format === 'jpeg' ? 'jpg' : item.format}`;
+                a.download = `omlx-${item.model}-${item.seed ?? item.id}.${item.format === 'jpeg' ? 'jpg' : item.format}`;
                 a.click();
             },
             reuse(item) {
                 if (this.models.some((m) => m.id === item.model)) this.modelId = item.model;
+                this.lightbox = null;
+                if (item.background_removal) {
+                    this.backgroundLimit = item.background_removal.limit;
+                    return;
+                }
                 this.prompt = item.prompt;
                 this.negativePrompt = item.negative_prompt || '';
                 this.seed = item.seed;
@@ -593,7 +647,6 @@
                 this.customSize = true;
                 this.width = item.width;
                 this.height = item.height;
-                this.lightbox = null;
             },
             async useAsReference(item) {
                 if (!this.canEdit) {
@@ -604,8 +657,8 @@
                     }
                     this.modelId = editor.id;
                 }
-                this.mode = 'edit';
-                await this.addReferenceBlob(item.blob, `${item.seed}.${item.format}`);
+                if (!this.editOnly) this.mode = 'edit';
+                await this.addReferenceBlob(item.blob, `${item.seed ?? item.id}.${item.format}`);
                 this.lightbox = null;
             },
             async copyPrompt(item) {

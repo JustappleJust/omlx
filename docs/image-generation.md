@@ -111,6 +111,42 @@ Input limits:
 Qwen-Image outputs RGBA. PNG and WebP keep a non-opaque alpha channel; JPEG
 is flattened.
 
+### Background removal with macOS Vision
+
+On Apple Silicon with macOS 15 or newer, turn on **macOS Vision** in
+**Dashboard → Settings → Integrations**. The `macos-vision` model then
+appears in the API model lists and the Media playground. The switch takes
+effect immediately. For a headless server, set `integrations.macos_vision_enabled`
+to `true` in the server's `settings.json` before startup.
+
+Use a fork build with the precompiled Vision helper. For an editable checkout,
+run `make vision-helper` once with the macOS Swift toolchain. Running the
+helper requires neither Xcode nor `omlx[image]`, and no model is downloaded.
+
+Send exactly one image to `POST /v1/images/edits` as an `image` (or `image[]`)
+file or as a base64 string in the JSON `images` array. No prompt is required.
+
+```bash
+# Return all detected foreground instances.
+curl http://localhost:8000/v1/images/edits -H "Authorization: Bearer $KEY" \
+  --form-string 'model=macos-vision' -F 'image=@subjects.jpg'
+
+# Return at most one instance.
+curl http://localhost:8000/v1/images/edits -H "Authorization: Bearer $KEY" \
+  --form-string 'model=macos-vision' --form-string 'n=1' -F 'image=@subjects.jpg'
+```
+
+Each entry in `data` is one transparent PNG at the input's pixel scale,
+cropped to its own nonzero-alpha bounds after applying EXIF orientation.
+`n` is an optional positive maximum, not a requested total. Omit it to
+receive all visible instances in Vision instance order. When there is no
+visible foreground, `data` is empty. Results use `b64_json` by default;
+`response_format=url` returns
+PNG data URLs. The individual crops can have different dimensions. Fixed
+output sizes, supplied masks and non-PNG output are not supported. If the
+combined PNGs exceed 128 MiB, the whole request fails rather than truncating
+the results.
+
 ## Per-model settings
 
 You can set these in the admin dashboard under Model settings, or in

@@ -78,6 +78,26 @@ class ImageEditRequest(ImageGenerationRequest):
     strength: Optional[float] = Field(default=None, gt=0, le=1)
 
 
+class VisionEditRequest(BaseModel):
+    """Edit fields for the opt-in macOS foreground extraction model."""
+
+    model: str
+    prompt: str | None = None
+    n: int | None = Field(default=None, strict=True, gt=0)
+    images: list[str] = Field(default_factory=list)
+    mask: None = None
+    size: Literal["auto"] | None = None
+    response_format: Literal["b64_json", "url"] = "b64_json"
+    output_format: Literal["png"] = "png"
+
+    @field_validator("n", mode="before")
+    @classmethod
+    def _parse_form_limit(cls, value: object) -> object:
+        if isinstance(value, str) and value.isascii() and value.isdecimal():
+            return int(value)
+        return value
+
+
 class ImageData(BaseModel):
     b64_json: Optional[str] = None
     url: Optional[str] = None

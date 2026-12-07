@@ -602,6 +602,7 @@ RSYNC_EXCLUDES=(
     --exclude='.git'
     --exclude='custom_kernels/*/csrc'
     --exclude='custom_kernels/include'
+    --exclude='native/bin/macos-vision'
     # Tailwind CLI left over from before the web UI moved to apps/omlx-web.
     --exclude='admin/tailwindcss-*'
 )
@@ -616,6 +617,11 @@ rsync -a \
     "${RSYNC_EXCLUDES[@]}" \
     "$REPO_ROOT/omlx/" "$RESOURCES_DIR/omlx/"
 ok "  + omlx package"
+
+VISION_HELPER="$RESOURCES_DIR/omlx/native/bin/macos-vision"
+bash "$REPO_ROOT/scripts/build_macos_vision.sh" "$VISION_HELPER"
+codesign --force --sign - "$VISION_HELPER" >/dev/null 2>&1
+ok "  + signed macOS Vision helper"
 
 log "Copying omlx_web package from source tree…"
 rm -rf "$RESOURCES_DIR/omlx_web"

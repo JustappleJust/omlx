@@ -111,6 +111,8 @@ from .api.embedding_utils import (
     truncate_embedding,
 )
 from .api.grammar import compile_qwen4_grammar
+from .api.image_routes import generation_router as image_generation_router
+from .api.image_routes import router as image_router
 from .api.markitdown import (
     MARKITDOWN_MODEL_ID,
     MarkItDownRequestError,
@@ -229,6 +231,7 @@ from .engine.reranker import RerankerEngine
 from .engine.decision import DecisionEngine
 from .engine.image_gen import ImageGenEngine
 from .engine.music_gen import MusicGenEngine
+from .image_gen.registry import mflux_available
 from .music_gen.registry import music_available
 from .engine_pool import (
     CLAUDE_DESKTOP_TIER_FAMILY,
@@ -263,7 +266,7 @@ from .prefill_helper.routes import router as prefill_helper_router
 from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_pool
 from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
-from .utils import gpu_power, macos_say
+from .utils import gpu_power, macos_say, macos_vision
 from .utils.network import is_loopback_bind
 
 logging.basicConfig(level=logging.INFO)
@@ -841,13 +844,11 @@ from .api.websearch_routes import set_global_settings_getter as _set_websearch_s
 _set_websearch_settings(lambda: _server_state.global_settings)
 app.include_router(websearch_router, dependencies=[Depends(verify_inference_api_key)])
 
-# Include image-generation routes only when mflux (omlx[image]) is installed.
-import importlib.util as _importlib_util
-
-if _importlib_util.find_spec("mflux") is not None:
-    from .api.image_routes import router as image_router
-
-    app.include_router(image_router, dependencies=[Depends(verify_inference_api_key)])
+app.include_router(image_router, dependencies=[Depends(verify_inference_api_key)])
+if mflux_available():
+    app.include_router(
+        image_generation_router, dependencies=[Depends(verify_inference_api_key)]
+    )
 
 # Include music-generation routes only when tiktoken (omlx[music]) is installed.
 if music_available():
@@ -4059,6 +4060,15 @@ async def _list_visible_models() -> list[ModelInfo]:
     if macos_say.enabled(_server_state.global_settings):
         models.append(
             ModelInfo(id=macos_say.MODEL_ID, owned_by="omlx", model_type="audio_tts")
+        )
+
+    models = [model for model in models if model.id != macos_vision.MODEL_ID]
+    if (
+        macos_vision.enabled(_server_state.global_settings)
+        and macos_vision.executable()
+    ):
+        models.append(
+            ModelInfo(id=macos_vision.MODEL_ID, owned_by="omlx", model_type="image")
         )
 
     # Favorites first; stable sort keeps alphabetical order within groups.

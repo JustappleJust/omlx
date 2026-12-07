@@ -124,7 +124,7 @@ from ..settings import (
     SubKeyEntry,
     burst_decode_env,
 )
-from ..utils import gpu_power
+from ..utils import gpu_power, macos_vision
 from ..utils.fatal import is_command_buffer_error
 from ..utils.hardware import (
     compute_owner_hash,
@@ -947,6 +947,7 @@ class GlobalSettingsRequest(BaseModel):
     markitdown_max_files_per_request: int | None = None
     markitdown_pdf_processing_engine: str | None = None
     macos_say_enabled: bool | None = None
+    macos_vision_enabled: bool | None = None
     web_search_provider: str | None = None
     web_search_brave_api_key: str | None = None
     web_search_searxng_url: str | None = None
@@ -5399,6 +5400,8 @@ def _global_settings_response(global_settings):
             "markitdown_max_files_per_request": global_settings.integrations.markitdown_max_files_per_request,
             "markitdown_pdf_processing_engine": global_settings.integrations.markitdown_pdf_processing_engine,
             "macos_say_enabled": global_settings.integrations.macos_say_enabled,
+            "macos_vision_enabled": global_settings.integrations.macos_vision_enabled,
+            "macos_vision_available": macos_vision.executable() is not None,
             "web_search_provider": global_settings.integrations.web_search_provider,
             "web_search_brave_api_key": global_settings.integrations.web_search_brave_api_key,
             "web_search_searxng_url": global_settings.integrations.web_search_searxng_url,
@@ -6437,6 +6440,11 @@ async def update_global_settings(
     if "macos_say_enabled" in request.model_fields_set:
         global_settings.integrations.macos_say_enabled = bool(
             request.macos_say_enabled
+        )
+        integrations_changed = True
+    if "macos_vision_enabled" in request.model_fields_set:
+        global_settings.integrations.macos_vision_enabled = bool(
+            request.macos_vision_enabled
         )
         integrations_changed = True
     if "markitdown_expose_model" in request.model_fields_set:

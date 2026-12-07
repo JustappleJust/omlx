@@ -1,27 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Image endpoints (OpenAI-compatible ``/v1/images/generations`` and ``/edits``).
-
-Model resolution, loading, memory admission and the eviction-proof lease all
-go through :func:`omlx.server.get_engine` (``EngineType.IMAGE``), so image models share the
-engine pool's LRU / TTL / pinning and the process memory enforcer with every
-other model type.
-"""
+"""OpenAI-compatible image generation, editing, and built-in foreground extraction."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, Optional
+from typing import Optional, TypeVar
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from starlette.datastructures import UploadFile
 
 from ..exceptions import OutOfMemoryError, SchedulerQueueFullError
+from ..image_gen.registry import find_adapter, mflux_available
 from ..server_metrics import get_server_metrics
+from ..utils import macos_vision
 from .image_io import MAX_EDIT_IMAGES, decode_base64_image, decode_image, read_upload
 from .image_models import (
     ImageData,
@@ -29,12 +28,14 @@ from .image_models import (
     ImageGenerationRequest,
     ImageGenerationResponse,
     ImageUsage,
+    VisionEditRequest,
     parse_size,
 )
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+generation_router = APIRouter()
 
 
 @asynccontextmanager
@@ -70,8 +71,6 @@ async def _acquire(model: str, needs_edit: bool = False):
             f"(type: {entry.model_type}).",
         )
     if needs_edit and entry is not None:
-        from ..image_gen.registry import find_adapter
-
         adapter = find_adapter(entry.model_path)
         if adapter is not None and not adapter.capabilities.edit:
             raise HTTPException(
@@ -121,6 +120,18 @@ def _check_not_quantizing() -> None:
             status_code=503,
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
+
+
+def _encode_image(
+    png_or_raster: bytes,
+    output_format: str,
+    response_format: str,
+    seed: int | None = None,
+) -> ImageData:
+    b64 = base64.b64encode(png_or_raster).decode("ascii")
+    if response_format == "url":
+        return ImageData(url=f"data:image/{output_format};base64,{b64}", seed=seed)
+    return ImageData(b64_json=b64, seed=seed)
 
 
 async def _run(
@@ -200,14 +211,12 @@ async def _run(
             logger.exception("Image generation failed")
             raise HTTPException(status_code=500, detail=f"Image generation failed: {e}") from e
 
-    mime = f"image/{request.output_format}"
-    data = []
-    for r in results:
-        b64 = base64.b64encode(r["data"]).decode("ascii")
-        if request.response_format == "url":
-            data.append(ImageData(url=f"data:{mime};base64,{b64}", seed=r["seed"]))
-        else:
-            data.append(ImageData(b64_json=b64, seed=r["seed"]))
+    data = [
+        _encode_image(
+            r["data"], request.output_format, request.response_format, r["seed"]
+        )
+        for r in results
+    ]
 
     try:
         get_server_metrics().record_request_complete(
@@ -234,85 +243,195 @@ async def _run(
     )
 
 
-@router.post("/v1/images/generations", response_model=ImageGenerationResponse)
+@generation_router.post(
+    "/v1/images/generations", response_model=ImageGenerationResponse
+)
 async def create_image(request: ImageGenerationRequest, raw: Request):
+    if request.model == macos_vision.MODEL_ID:
+        raise HTTPException(
+            status_code=400, detail="macos-vision only supports image edits."
+        )
     return await _run(request, raw)
 
 
 _FORM_LIST_FIELDS = ("image", "image[]", "images", "images[]")
+_EditRequest = TypeVar("_EditRequest", ImageEditRequest, VisionEditRequest)
 
 
-async def _parse_edit_request(raw: Request) -> tuple[ImageEditRequest, list, Any]:
-    """Accept OpenAI multipart (image / image[] / mask files) or JSON (base64)."""
-    content_type = raw.headers.get("content-type", "")
-    if content_type.startswith("multipart/form-data"):
-        form = await raw.form()
-        files = []
-        for key in _FORM_LIST_FIELDS:
-            files.extend(v for v in form.getlist(key) if not isinstance(v, str))
-        fields: dict[str, Any] = {}
-        for key, value in form.multi_items():
-            if key in _FORM_LIST_FIELDS or key == "mask" or not isinstance(value, str):
-                continue
-            fields[key] = value
-        if "accel" in fields:
-            fields["accel"] = _parse_json_field("accel", fields["accel"])
+def _validate_edit(schema: type[_EditRequest], payload: object) -> _EditRequest:
+    try:
+        return schema.model_validate(payload)
+    except ValidationError as e:
+        errors = e.errors(include_url=False, include_context=False, include_input=False)
+        raise HTTPException(status_code=422, detail=errors) from e
+
+
+def _vision_response(pngs: list[bytes], response_format: str) -> JSONResponse:
+    result = ImageGenerationResponse(
+        created=int(time.time()),
+        data=[_encode_image(png, "png", response_format) for png in pngs],
+        output_format="png",
+    )
+    return JSONResponse(result.model_dump(exclude_none=True))
+
+
+async def _edit_vision(
+    raw: Request,
+    payload: dict[str, object],
+    uploads: list[UploadFile] | None,
+    mask_upload: UploadFile | str | None,
+) -> JSONResponse:
+    if not macos_vision.enabled(_server_state().global_settings):
+        raise HTTPException(
+            status_code=404, detail="The macos-vision model is disabled."
+        )
+    helper = macos_vision.executable()
+    if helper is None:
+        raise HTTPException(
+            status_code=503,
+            detail="macos-vision requires Apple Silicon, macOS 15+, and the Vision helper. "
+            "Install a build that includes it, or run 'make vision-helper' in a source checkout.",
+        )
+    request = _validate_edit(VisionEditRequest, payload)
+    if mask_upload is not None:
+        raise HTTPException(
+            status_code=400, detail="macos-vision does not accept a mask."
+        )
+    if len(request.images if uploads is None else uploads) != 1:
+        raise HTTPException(
+            status_code=400, detail="macos-vision requires exactly one image."
+        )
+    started = time.perf_counter()
+    if uploads is None:
+        data = await asyncio.to_thread(decode_base64_image, request.images[0])
+    else:
+        data = await read_upload(uploads[0])
+    image = await asyncio.to_thread(decode_image, data)
+    task = asyncio.create_task(macos_vision.remove_background(helper, image, request.n))
+    try:
+        while not task.done():
+            done, _ = await asyncio.wait({task}, timeout=1.0)
+            if not done and await raw.is_disconnected():
+                raise HTTPException(status_code=499, detail="Client disconnected")
+        pngs = task.result()
+    except macos_vision.OutputTooLargeError as e:
+        raise HTTPException(
+            status_code=413,
+            detail=f"The combined PNG output exceeds {macos_vision.MAX_OUTPUT_BYTES} bytes. "
+            "Reduce the input resolution or limit n.",
+        ) from e
+    except TimeoutError as e:
+        raise HTTPException(status_code=504, detail="macOS Vision timed out.") from e
+    except (OSError, RuntimeError) as e:
+        logger.exception("macOS Vision foreground extraction failed")
+        raise HTTPException(
+            status_code=500, detail="macOS Vision foreground extraction failed."
+        ) from e
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    response = await asyncio.to_thread(_vision_response, pngs, request.response_format)
+    get_server_metrics().record_request_complete(
+        prompt_tokens=0,
+        completion_tokens=0,
+        model_id=macos_vision.MODEL_ID,
+        request_duration=time.perf_counter() - started,
+    )
+    return response
+
+
+async def _dispatch_edit(
+    raw: Request,
+    payload: object,
+    uploads: list[UploadFile] | None = None,
+    mask_upload: UploadFile | str | None = None,
+) -> ImageGenerationResponse | JSONResponse:
+    if isinstance(payload, dict) and payload.get("model") == macos_vision.MODEL_ID:
+        return await _edit_vision(raw, payload, uploads, mask_upload)
+    if not mflux_available():
+        raise HTTPException(status_code=404, detail="Image diffusion requires mflux.")
+    if uploads is not None and isinstance(payload, dict) and "accel" in payload:
         try:
-            req = ImageEditRequest.model_validate(fields)
-        except ValidationError as e:
-            raise HTTPException(status_code=422, detail=e.errors(include_url=False)) from e
-        refs = [decode_image(await read_upload(f), f"image[{i}]") for i, f in enumerate(files)]
-        mask_file = form.get("mask")
+            payload["accel"] = json.loads(payload["accel"])
+        except ValueError as e:
+            raise HTTPException(
+                status_code=400, detail="Field 'accel' must be JSON"
+            ) from e
+    req = _validate_edit(ImageEditRequest, payload)
+    if uploads is None:
+        refs = [
+            decode_image(decode_base64_image(value), f"images[{i}]")
+            for i, value in enumerate(req.images)
+        ]
+        mask = decode_image(decode_base64_image(req.mask), "mask") if req.mask else None
+    else:
+        refs = [
+            decode_image(await read_upload(upload), f"image[{i}]")
+            for i, upload in enumerate(uploads)
+        ]
         mask = (
-            decode_image(await read_upload(mask_file), "mask")
-            if mask_file is not None and not isinstance(mask_file, str)
+            decode_image(await read_upload(mask_upload), "mask")
+            if isinstance(mask_upload, UploadFile)
             else None
         )
-    else:
-        try:
-            body = await raw.json()
-            req = ImageEditRequest.model_validate(body)
-        except ValidationError as e:
-            raise HTTPException(status_code=422, detail=e.errors(include_url=False)) from e
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=f"Invalid JSON body: {e}") from e
-        refs = [decode_image(decode_base64_image(v), f"images[{i}]") for i, v in enumerate(req.images)]
-        mask = decode_image(decode_base64_image(req.mask), "mask") if req.mask else None
     if not refs:
-        raise HTTPException(status_code=400, detail="At least one input image is required.")
+        raise HTTPException(
+            status_code=400, detail="At least one input image is required."
+        )
     if len(refs) > MAX_EDIT_IMAGES:
-        raise HTTPException(status_code=400, detail=f"At most {MAX_EDIT_IMAGES} input images.")
-    return req, refs, mask
-
-
-def _parse_json_field(name: str, value: str):
-    import json
-
-    try:
-        return json.loads(value)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=f"Field {name!r} must be JSON") from e
+        raise HTTPException(
+            status_code=400, detail=f"At most {MAX_EDIT_IMAGES} input images."
+        )
+    return await _run(req, raw, references=refs, mask=mask, strength=req.strength)
 
 
 @router.post("/v1/images/edits", response_model=ImageGenerationResponse)
 async def edit_image(raw: Request):
-    """OpenAI-compatible image editing (one or more reference images)."""
-    req, refs, mask = await _parse_edit_request(raw)
-    return await _run(req, raw, references=refs, mask=mask, strength=req.strength)
+    """Accept multipart uploads or JSON with base64-encoded references."""
+    if raw.headers.get("content-type", "").startswith("multipart/form-data"):
+        async with raw.form() as form:
+            uploads = [
+                value
+                for key in _FORM_LIST_FIELDS
+                for value in form.getlist(key)
+                if isinstance(value, UploadFile)
+            ]
+            fields = {
+                key: value
+                for key, value in form.multi_items()
+                if key not in _FORM_LIST_FIELDS
+                and key != "mask"
+                and isinstance(value, str)
+            }
+            return await _dispatch_edit(raw, fields, uploads, form.get("mask"))
+    try:
+        payload = await raw.json()
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {e}") from e
+    return await _dispatch_edit(raw, payload)
 
 
 @router.get("/v1/images/models")
 async def list_image_models():
-    """Image-generation models known to the pool, with their defaults."""
+    """Show available diffusion models and the opt-in native editor."""
     state = _server_state()
-    pool = getattr(state, "engine_pool", None)
-    if pool is None:
+    native = (
+        macos_vision.enabled(state.global_settings)
+        and macos_vision.executable() is not None
+    )
+    diffusion = mflux_available()
+    if not diffusion and not native:
+        raise HTTPException(status_code=404, detail="No image models are available.")
+    pool = state.engine_pool if diffusion else None
+    if diffusion and pool is None and not native:
         raise HTTPException(status_code=503, detail="Server not initialized")
-    from ..image_gen.registry import find_adapter
 
     out = []
-    for mid, entry in pool._entries.items():
-        if entry.engine_type != "image":
+    entries = pool._entries.items() if pool is not None else ()
+    for mid, entry in entries:
+        if entry.engine_type != "image" or mid == macos_vision.MODEL_ID:
             continue
         adapter = find_adapter(entry.model_path)
         d = adapter.defaults if adapter else None
@@ -335,6 +454,24 @@ async def list_image_models():
                     if d
                     else None
                 ),
+            }
+        )
+    if native:
+        out.append(
+            {
+                "id": macos_vision.MODEL_ID,
+                "adapter": macos_vision.MODEL_ID,
+                "capabilities": {
+                    "generate": False,
+                    "edit": True,
+                    "max_references": 1,
+                    "mask": False,
+                    "strength": False,
+                    "background_removal": True,
+                },
+                "loaded": False,
+                "estimated_size": 0,
+                "defaults": None,
             }
         )
     return {"object": "list", "data": out}

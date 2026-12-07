@@ -1812,6 +1812,33 @@
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
                             <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
                                 <div class="flex items-center gap-3">
+                                    <i data-lucide="image" class="w-4 h-4 text-neutral-500"></i>
+                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.integrations.macos_vision.section_label') }}</span>
+                                </div>
+                                <span class="badge bg-neutral-200 text-neutral-600 border-neutral-300 font-mono">macos-vision</span>
+                            </div>
+                            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
+                                <div>
+                                    <span id="macos-vision-label" class="text-sm text-neutral-700">{{ t('settings.integrations.macos_vision.enabled') }}</span>
+                                    <p id="macos-vision-hint" class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.macos_vision.enabled_hint') }}</p>
+                                    <p id="macos-vision-unavailable" x-show="!globalSettings.integrations.macos_vision_available" x-cloak
+                                       class="text-xs text-amber-700 mt-1">{{ t('settings.integrations.macos_vision.unavailable_hint') }}</p>
+                                </div>
+                                <button type="button" role="switch" aria-labelledby="macos-vision-label"
+                                        :aria-describedby="globalSettings.integrations.macos_vision_available ? 'macos-vision-hint' : 'macos-vision-hint macos-vision-unavailable'"
+                                        :aria-checked="globalSettings.integrations.macos_vision_enabled ? 'true' : 'false'"
+                                        :disabled="!globalSettings.integrations.macos_vision_available"
+                                        @click="globalSettings.integrations.macos_vision_enabled = !globalSettings.integrations.macos_vision_enabled; saveIntegrationSettings()"
+                                        :class="globalSettings.integrations.macos_vision_enabled ? 'bg-black' : 'bg-neutral-200'"
+                                        class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black disabled:opacity-40 disabled:cursor-not-allowed">
+                                    <span :class="globalSettings.integrations.macos_vision_enabled ? 'translate-x-5' : 'translate-x-0'"
+                                          class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                </button>
+                            </div>
+                        </div>
+                        <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
+                            <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
+                                <div class="flex items-center gap-3">
                                     <i data-lucide="globe" class="w-4 h-4 text-neutral-500"></i>
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.integrations.websearch.section_label') }}</span>
                                 </div>

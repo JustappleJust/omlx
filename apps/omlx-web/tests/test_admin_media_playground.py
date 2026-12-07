@@ -3,8 +3,11 @@
 
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
+import pytest
 from jinja2 import Environment, FileSystemLoader
 
 ROOT = Path(__file__).parents[1]
@@ -40,7 +43,10 @@ def test_translated_not_copied_in_cjk_locales():
     for lang in ("zh-TW", "zh", "ja", "ko"):
         locale = json.loads((I18N / f"{lang}.json").read_text(encoding="utf-8"))
         same = [
-            k for k in ("images.mode.edit", "images.gallery", "media.tab.music", "media.music.lyrics")
+            k for k in (
+                "images.mode.edit", "images.gallery", "images.background_removal.empty",
+                "media.tab.music", "media.music.lyrics",
+            )
             if locale[k] == en[k]
         ]
         assert not same, f"{lang} untranslated: {same}"
@@ -71,7 +77,8 @@ def test_template_renders():
 
 def test_controls_follow_capabilities():
     # edit mode, mask tools, strength and step cache only show when the model has them
-    assert 'x-show="canEdit"' in TEMPLATE
+    assert 'x-show="canEdit && !editOnly"' in TEMPLATE
+    assert 'x-show="editing"' in TEMPLATE
     assert 'x-show="caps.mask"' in TEMPLATE
     assert 'x-show="caps.strength"' in TEMPLATE
     assert "includes('step_cache')" in TEMPLATE
@@ -83,6 +90,128 @@ def test_edit_uses_multipart_and_generation_json():
     assert "fd.append('mask'" in SCRIPT
     assert "'Content-Type': 'application/json'" in SCRIPT
     assert "AbortController" in SCRIPT  # cancel aborts the request -> server cancels
+
+
+def test_background_removal_payload_and_gallery():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for media behavior tests")
+    script = r"""
+const assert = require('node:assert/strict');
+const {resolveObjectURL} = require('node:buffer');
+const {randomUUID} = require('node:crypto');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const pngs = [
+    'iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAYAAAC56t6BAAAAFUlEQVR4nGNk0IhqYGBgYGACESgMABhEAQh1HMZhAAAAAElFTkSuQmCC',
+    'iVBORw0KGgoAAAANSUhEUgAAAAUAAAAHCAYAAADAp4fuAAAAFUlEQVR4nGNk0IhqYEADTOgCdBUEAJVgARBuDZclAAAAAElFTkSuQmCC',
+];
+const models = [
+    {id: 'local-cutouts', capabilities: {
+        generate: false, edit: true, max_references: 1, mask: false, strength: false, background_removal: true,
+    }, defaults: null},
+    {id: 'diffusion', capabilities: {generate: true, edit: true, max_references: 2}},
+];
+const requests = [], intervals = [], saved = [], downloads = [];
+const storage = new Map();
+const locale = JSON.parse(fs.readFileSync('omlx_web/i18n/en.json', 'utf8'));
+let outputs = pngs.map(b64_json => ({b64_json}));
+const context = {
+    window: {t: key => locale[key]},
+    localStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value)},
+    document: {createElement: () => ({click() { downloads.push(this.download); }})},
+    fetch: async (path, options) => {
+        if (path === '/v1/images/models') return {ok: true, json: async () => ({data: models})};
+        requests.push({path, ...options});
+        return {ok: true, json: async () => ({created: 1, output_format: 'png', data: outputs})};
+    },
+    setInterval: (_callback, ms) => intervals.push(ms), clearInterval: () => {},
+    performance, FormData, Blob, atob, AbortController, URL, crypto: {randomUUID},
+    Image: class {
+        set src(url) {
+            resolveObjectURL(url).arrayBuffer().then(bytes => {
+                const png = Buffer.from(bytes);
+                this.naturalWidth = png.readUInt32BE(16);
+                this.naturalHeight = png.readUInt32BE(20);
+                this.onload();
+            });
+        }
+    },
+    indexedDB: {open() {
+        const request = {result: {transaction() {
+            const tx = {objectStore: () => ({put(item) {
+                saved.push(item);
+                queueMicrotask(() => tx.oncomplete());
+            }})};
+            return tx;
+        }}};
+        queueMicrotask(() => request.onsuccess());
+        return request;
+    }},
+};
+(async () => {
+    vm.runInNewContext(fs.readFileSync('omlx_web/static/js/images.js', 'utf8'), context);
+    const state = context.window.imagePlayground();
+    state.$nextTick = () => {};
+    await state.loadModels();
+    assert.equal(state.canSubmit, false);
+    Object.assign(state, {n: 3, outputFormat: 'jpeg', seed: '99'});
+    const input = new Blob([Buffer.from(pngs[0], 'base64')], {type: 'image/png'});
+    input.name = 'photo.png';
+    await state.addFiles([input, input]);
+    assert.equal(state.references.length, 1);
+
+    const parts = body => Array.from(body, ([key, value]) => [key, typeof value === 'string' ? value : value.name]);
+    await state.submit();
+    assert.deepEqual([requests[0].method, requests[0].path], ['POST', '/v1/images/edits']);
+    assert.deepEqual(parts(requests[0].body), [
+        ['model', 'local-cutouts'], ['output_format', 'png'], ['image', 'photo.png'],
+    ]);
+    assert.deepEqual(saved.map(i => [i.mode, i.width, i.height, i.blob.type]), [
+        ['edit', 2, 3, 'image/png'], ['edit', 5, 7, 'image/png'],
+    ]);
+    assert.equal(state.current, saved[0]);
+    await state.useAsReference(saved[1]);
+    assert.equal(state.references[0].name, 'photo.png');
+    assert.equal(state.references.length, 1);
+    saved.forEach(item => state.download(item));
+    assert.deepEqual(downloads, saved.map(item => `omlx-local-cutouts-${item.id}.png`));
+
+    for (const invalid of ['0', '1.5']) {
+        state.backgroundLimit = invalid;
+        assert.equal(state.canSubmit, false);
+    }
+    state.backgroundLimit = '7';
+    state.saveForm();
+    const restored = context.window.imagePlayground();
+    restored.restoreForm();
+    assert.deepEqual([restored.backgroundLimit, restored.n, restored.mode], ['7', 3, 'generate']);
+    outputs = [];
+    await state.submit();
+    assert.deepEqual(parts(requests[1].body), [
+        ['model', 'local-cutouts'], ['output_format', 'png'], ['n', '7'], ['image', 'photo.png'],
+    ]);
+    assert.equal(state.error, locale['images.background_removal.empty']);
+    assert.equal(state.current, saved[0]);
+    assert.equal(state.items.length, 2);
+    assert.deepEqual(intervals, []);
+
+    state.reuse(saved[0]);
+    assert.equal(state.backgroundLimit, '');
+    state.modelId = 'diffusion';
+    state.onModelChange();
+    state.prompt = 'Draw a sun';
+    await state.submit();
+    assert.deepEqual([requests[2].method, requests[2].path], ['POST', '/v1/images/generations']);
+    assert.deepEqual(JSON.parse(requests[2].body), {
+        model: 'diffusion', prompt: 'Draw a sun', n: 3, output_format: 'jpeg',
+        response_format: 'b64_json', size: '1024x1024', seed: 99,
+    });
+    assert.deepEqual(intervals, [100, 700]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, "-e", script], cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_audio_tabs_call_their_endpoints():

@@ -1043,6 +1043,7 @@ class IntegrationSettings:
     markitdown_max_files_per_request: int = 5
     markitdown_pdf_processing_engine: str = "markitdown"
     macos_say_enabled: bool = False
+    macos_vision_enabled: bool = False
     # "ddgs" (all engines) | "ddgs_custom" | "duckduckgo" | "brave" | "searxng"
     web_search_provider: str = "ddgs"
     web_search_brave_api_key: str = ""
@@ -1082,6 +1083,7 @@ class IntegrationSettings:
             "markitdown_max_files_per_request": self.markitdown_max_files_per_request,
             "markitdown_pdf_processing_engine": self.markitdown_pdf_processing_engine,
             "macos_say_enabled": self.macos_say_enabled,
+            "macos_vision_enabled": self.macos_vision_enabled,
             "web_search_provider": self.web_search_provider,
             "web_search_brave_api_key": self.web_search_brave_api_key,
             "web_search_searxng_url": self.web_search_searxng_url,
@@ -1124,6 +1126,7 @@ class IntegrationSettings:
                 "markitdown_pdf_processing_engine", "markitdown"
             ),
             macos_say_enabled=bool(data.get("macos_say_enabled", False)),
+            macos_vision_enabled=bool(data.get("macos_vision_enabled", False)),
             web_search_provider=data.get("web_search_provider", "ddgs"),
             web_search_brave_api_key=data.get("web_search_brave_api_key", ""),
             web_search_searxng_url=data.get("web_search_searxng_url", ""),

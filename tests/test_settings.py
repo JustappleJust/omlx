@@ -2944,6 +2944,7 @@ class TestIntegrationSettings:
         assert settings.codex_model is None
         assert settings.copilot_model is None
         assert settings.openclaw_tools_profile == "coding"
+        assert settings.macos_vision_enabled is False
 
     def test_from_dict_explicit_null_overrides_default(self):
         """Explicit None for a *_model field must be preserved."""
@@ -2957,6 +2958,7 @@ class TestIntegrationSettings:
             codex_model="m1",
             pi_model="m2",
             openclaw_tools_profile="custom",
+            macos_vision_enabled=True,
         )
         round_tripped = IntegrationSettings.from_dict(original.to_dict())
         assert round_tripped.to_dict() == original.to_dict()
