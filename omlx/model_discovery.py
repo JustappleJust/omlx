@@ -28,6 +28,7 @@ from transformers.utils.chat_template_utils import render_jinja_template
 
 from . import gguf
 from .music_gen.registry import is_music_component_dir, is_music_model_dir
+from .model_settings import QWEN4_EXP_MODEL_TYPES
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 
 logger = logging.getLogger(__name__)
@@ -153,7 +154,7 @@ VLM_NATIVE_TEXT_MODEL_TYPES = {
     # Hy4 and Hy4-flash: text-only conversions have no mlx-lm module either.
     "hy_v4_vl",
     "hy_v4_flash",
-    "qwen4_moe",
+    *QWEN4_EXP_MODEL_TYPES,
     "minimax_m3",
     # The VLM engine's loader also reads the earlier oMLX layout of text-only
     # Muse Spark conversions.
@@ -886,6 +887,9 @@ def detect_model_type(model_path: Path) -> ModelType:
                 "sidecar is present; using the LLM engine",
                 model_type,
             )
+        return "llm"
+
+    if normalized_type in QWEN4_EXP_MODEL_TYPES and not _has_vision_subconfig(config):
         return "llm"
 
     if normalized_type in VLM_NATIVE_TEXT_MODEL_TYPES:
@@ -1927,8 +1931,9 @@ def _register_model(
         except Exception:
             pass
 
-        # Keep text-only capability metadata when selecting the VLM MTP engine.
-        if model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
+        if model_type == "llm" and config_model_type in QWEN4_EXP_MODEL_TYPES:
+            engine_type = "vlm"
+        elif model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
             engine_type = "vlm"
             logger.info(
                 "%s is text-only Gemma 4 with a merged MTP head; serving it "
