@@ -2394,7 +2394,7 @@
                     specprefill_threshold: s.specprefill_threshold || null,
                     dflash_enabled: s.dflash_enabled || false,
                     dflash_draft_model: s.dflash_draft_model || '',
-                    dflash_draft_quant_enabled: s.dflash_draft_quant_enabled || false,
+                    dflash_draft_quant_enabled: s.dflash_draft_quant_enabled !== false,
                     dflash_draft_quant_weight_bits: s.dflash_draft_quant_weight_bits || 4,
                     dflash_draft_quant_group_size: s.dflash_draft_quant_group_size || 64,
                     dflash_draft_window_size: s.dflash_draft_window_size ?? null,
@@ -3766,7 +3766,7 @@
                         : null,
                     dflash_enabled: ms.dflash_enabled,
                     dflash_draft_model: ms.dflash_draft_model || null,
-                    dflash_draft_quant_enabled: ms.dflash_enabled && !!ms.dflash_draft_quant_enabled,
+                    dflash_draft_quant_enabled: ms.dflash_enabled ? !!ms.dflash_draft_quant_enabled : null,
                     dflash_draft_quant_weight_bits: ms.dflash_enabled && ms.dflash_draft_quant_enabled
                         ? parseInt(ms.dflash_draft_quant_weight_bits)
                         : null,
@@ -3855,7 +3855,7 @@
                         external_engine: null,
                         dflash_enabled: false,
                         dflash_draft_model: null,
-                        dflash_draft_quant_enabled: false,
+                        dflash_draft_quant_enabled: null,
                         dflash_draft_quant_weight_bits: null,
                         dflash_draft_quant_group_size: null,
                         dflash_draft_window_size: null,
@@ -4182,9 +4182,9 @@
                         this.modelSettings.specprefill_threshold = null;
                         this.modelSettings.dflash_enabled = false;
                         this.modelSettings.dflash_draft_model = null;
-                        this.modelSettings.dflash_draft_quant_enabled = false;
-                        this.modelSettings.dflash_draft_quant_weight_bits = null;
-                        this.modelSettings.dflash_draft_quant_group_size = null;
+                        this.modelSettings.dflash_draft_quant_enabled = true;
+                        this.modelSettings.dflash_draft_quant_weight_bits = 4;
+                        this.modelSettings.dflash_draft_quant_group_size = 64;
                         this.modelSettings.dflash_draft_window_size = null;
                         this.modelSettings.dflash_block_size = null;
                         this.modelSettings.dflash_verify_mode = 'adaptive';
@@ -4999,7 +4999,7 @@
                 const selected = engines.find(e => e.id === this.effectiveExternalEngine());
                 if (selected) return selected.compatible ? '' : selected.reason;
                 if (engines.some(e => e.compatible)) return '';
-                return engines.map(e => engines.length > 1 ? `${e.label}: ${e.reason}` : e.reason).join(' ');
+                return engines.map(e => engines.length > 1 ? `${e.label}: ${e.reason}` : e.reason).join('\n');
             },
 
             externalEngineNote() {
