@@ -46,6 +46,10 @@ from .. import gguf
 from .._version import __version__ as _omlx_version
 from ..api.markitdown import MARKITDOWN_MODEL_ID, markitdown_model_visible
 from ..api.openai_models import _coerce_tool_call_arguments
+from ..api.remote_media_cache import (
+    configured_remote_media_cache,
+    get_remote_media_cache,
+)
 from ..api.utils import _try_parse_json
 from ..engine.splash import (
     EXTERNAL_ENGINES,
@@ -119,6 +123,7 @@ from ..request import live_decode_rate
 from ..torch_runtime import latest_transformers, torch_runtime
 from ..settings import (
     BURST_DECODE_MODES,
+    REMOTE_MEDIA_URL_MODES,
     SPLASH_ACTIVATIONS,
     SPLASH_KV_FORMATS,
     SPLASH_MAX_CONCURRENT_REQUESTS,
@@ -960,6 +965,10 @@ class GlobalSettingsRequest(BaseModel):
     web_search_content_mode: str | None = None
     web_search_content_truncate: bool | None = None
     web_search_content_max_chars: int | None = None
+    remote_media_url_mode: str | None = None
+    remote_media_max_size_mb: int | None = None
+    remote_media_cache_ttl_minutes: int | None = None
+    remote_media_cache_max_size_mb: int | None = None
     # External engines: Splash. An empty path means automatic detection.
     splash_path: str | None = None
     splash_kv_format: str | None = None
@@ -5408,6 +5417,10 @@ def _global_settings_response(global_settings):
             "web_search_content_mode": global_settings.integrations.web_search_content_mode,
             "web_search_content_truncate": global_settings.integrations.web_search_content_truncate,
             "web_search_content_max_chars": global_settings.integrations.web_search_content_max_chars,
+            "remote_media_url_mode": global_settings.integrations.remote_media_url_mode,
+            "remote_media_max_size_mb": global_settings.integrations.remote_media_max_size_mb,
+            "remote_media_cache_ttl_minutes": global_settings.integrations.remote_media_cache_ttl_minutes,
+            "remote_media_cache_max_size_mb": global_settings.integrations.remote_media_cache_max_size_mb,
             "splash_path": global_settings.integrations.splash_path,
             "splash_kv_format": global_settings.integrations.splash_kv_format,
             "splash_activations": global_settings.integrations.splash_activations,
@@ -6587,6 +6600,62 @@ async def update_global_settings(
         global_settings.integrations.web_search_content_max_chars = (
             request.web_search_content_max_chars
         )
+        integrations_changed = True
+    if "remote_media_url_mode" in request.model_fields_set:
+        if request.remote_media_url_mode not in REMOTE_MEDIA_URL_MODES:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "remote_media_url_mode must be one of "
+                    f"{', '.join(REMOTE_MEDIA_URL_MODES)}"
+                ),
+            )
+        global_settings.integrations.remote_media_url_mode = (
+            request.remote_media_url_mode
+        )
+        integrations_changed = True
+    if "remote_media_max_size_mb" in request.model_fields_set:
+        if (
+            request.remote_media_max_size_mb is None
+            or request.remote_media_max_size_mb <= 0
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="remote_media_max_size_mb must be > 0",
+            )
+        global_settings.integrations.remote_media_max_size_mb = (
+            request.remote_media_max_size_mb
+        )
+        integrations_changed = True
+    remote_media_cache_changed = False
+    if "remote_media_cache_ttl_minutes" in request.model_fields_set:
+        if (
+            request.remote_media_cache_ttl_minutes is None
+            or request.remote_media_cache_ttl_minutes < 0
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="remote_media_cache_ttl_minutes must be >= 0",
+            )
+        global_settings.integrations.remote_media_cache_ttl_minutes = (
+            request.remote_media_cache_ttl_minutes
+        )
+        remote_media_cache_changed = True
+    if "remote_media_cache_max_size_mb" in request.model_fields_set:
+        if (
+            request.remote_media_cache_max_size_mb is None
+            or request.remote_media_cache_max_size_mb <= 0
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="remote_media_cache_max_size_mb must be > 0",
+            )
+        global_settings.integrations.remote_media_cache_max_size_mb = (
+            request.remote_media_cache_max_size_mb
+        )
+        remote_media_cache_changed = True
+    if remote_media_cache_changed:
+        await asyncio.to_thread(configured_remote_media_cache(global_settings).trim)
         integrations_changed = True
 
     if integrations_changed:
@@ -8226,6 +8295,10 @@ async def clear_ssd_cache(is_admin: bool = Depends(require_admin)):
                 total_deleted += sidecar_count
             except Exception as exc:
                 logger.warning("Failed to clean SSD cache directory: %s", exc)
+
+        total_deleted += await asyncio.to_thread(
+            get_remote_media_cache(global_settings).clear
+        )
 
         # When no distributed engine is resident, no rank-local maintenance
         # endpoint exists. Clear the coordinator's cold cluster trees directly

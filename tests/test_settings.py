@@ -3023,6 +3023,22 @@ class TestIntegrationSettings:
         assert "markitdown_max_files_per_request must be > 0" in errors
         assert "markitdown_pdf_processing_engine must not be empty" in errors
 
+    def test_remote_media_validation(self):
+        assert IntegrationSettings.from_dict({}).remote_media_url_mode == "disabled"
+        settings = GlobalSettings()
+        settings.integrations.remote_media_url_mode = "ftp"
+        settings.integrations.remote_media_max_size_mb = 0
+        settings.integrations.remote_media_cache_ttl_minutes = -1
+        settings.integrations.remote_media_cache_max_size_mb = 0
+        errors = settings.validate()
+        assert (
+            "remote_media_url_mode must be one of ['disabled', 'https', 'http_https']"
+            in errors
+        )
+        assert "remote_media_max_size_mb must be > 0" in errors
+        assert "remote_media_cache_ttl_minutes must be >= 0" in errors
+        assert "remote_media_cache_max_size_mb must be > 0" in errors
+
     def test_web_search_defaults(self):
         settings = IntegrationSettings()
         assert settings.web_search_provider == "ddgs"

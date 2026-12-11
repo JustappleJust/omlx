@@ -49,7 +49,8 @@ _VIDEO_PROCESSOR_KEYS = (
 )
 _VIDEO_INPUT_ERROR = (
     "Video inputs must be base64 data URIs (data:video/...;base64,...). "
-    "Remote URLs and local file paths are not supported."
+    "Remote URLs need remote media URLs enabled in the server settings; "
+    "local file paths are not supported."
 )
 
 

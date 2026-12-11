@@ -2517,5 +2517,18 @@
   "cluster.device_card.helper_ready": "{name} can speed up long prompts for models on this Mac.",
   "modal.model_settings.dflash_conflict_mtp": "Disable Lightning MTP first.",
   "modal.model_settings.dflash_conflict_vlm_mtp": "Disable VLM MTP first.",
-  "modal.model_settings.sampling_parameters": "Sampling Parameters"
+  "modal.model_settings.sampling_parameters": "Sampling Parameters",
+  "settings.integrations.remote_media.section_label": "Remote-Medien-URLs",
+  "settings.integrations.remote_media.mode": "Remote-URL-Eingaben",
+  "settings.integrations.remote_media.mode_hint": "API-Anfragen dürfen Bilder und Videos als http(s)-URLs übergeben. Der Server lädt sie herunter; lokale und private Netzwerkadressen sind immer gesperrt.",
+  "settings.integrations.remote_media.mode_disabled": "Deaktiviert",
+  "settings.integrations.remote_media.mode_https": "Nur HTTPS",
+  "settings.integrations.remote_media.mode_http_https": "HTTP und HTTPS",
+  "settings.integrations.remote_media.max_size": "Maximale Downloadgröße",
+  "settings.integrations.remote_media.max_size_hint": "Größere Remote-Dateien werden abgelehnt. Das Limit für Bild-Uploads gilt weiterhin.",
+  "settings.integrations.remote_media.cache_ttl": "Cache-Dauer",
+  "settings.integrations.remote_media.cache_ttl_hint": "Heruntergeladene Dateien so lange im SSD-Cache behalten, damit wiederholte URLs in einem Gespräch nicht erneut geladen werden. 0 deaktiviert den Cache.",
+  "settings.integrations.remote_media.cache_size": "Cache-Größenlimit",
+  "settings.integrations.remote_media.cache_size_hint": "Ist dieser Platz belegt, werden die am längsten ungenutzten Dateien entfernt.",
+  "settings.integrations.remote_media.minutes": "Min."
 }

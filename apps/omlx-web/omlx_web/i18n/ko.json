@@ -2517,5 +2517,18 @@
   "cluster.device_card.helper_ready": "{name}에서 이 Mac 모델의 긴 프롬프트를 빠르게 처리할 수 있습니다.",
   "modal.model_settings.dflash_conflict_mtp": "Lightning MTP를 먼저 비활성화하세요.",
   "modal.model_settings.dflash_conflict_vlm_mtp": "VLM MTP를 먼저 비활성화하세요.",
-  "modal.model_settings.sampling_parameters": "샘플링 파라미터"
+  "modal.model_settings.sampling_parameters": "샘플링 파라미터",
+  "settings.integrations.remote_media.section_label": "원격 미디어 URL",
+  "settings.integrations.remote_media.mode": "원격 URL 입력",
+  "settings.integrations.remote_media.mode_hint": "API 요청에서 이미지와 동영상을 http(s) URL로 전달할 수 있습니다. 서버가 다운로드하며, 로컬 및 사설 네트워크 주소는 항상 차단됩니다.",
+  "settings.integrations.remote_media.mode_disabled": "사용 안 함",
+  "settings.integrations.remote_media.mode_https": "HTTPS만",
+  "settings.integrations.remote_media.mode_http_https": "HTTP 및 HTTPS",
+  "settings.integrations.remote_media.max_size": "최대 다운로드 크기",
+  "settings.integrations.remote_media.max_size_hint": "이보다 큰 원격 파일을 거부합니다. 이미지 업로드 한도도 계속 적용됩니다.",
+  "settings.integrations.remote_media.cache_ttl": "캐시 유지 시간",
+  "settings.integrations.remote_media.cache_ttl_hint": "다운로드한 파일을 SSD 캐시에 이 시간 동안 보관해 대화 중 반복되는 URL을 다시 받지 않습니다. 0이면 캐시를 끕니다.",
+  "settings.integrations.remote_media.cache_size": "캐시 용량 한도",
+  "settings.integrations.remote_media.cache_size_hint": "이 용량을 넘으면 가장 오래 사용하지 않은 파일부터 삭제합니다.",
+  "settings.integrations.remote_media.minutes": "분"
 }

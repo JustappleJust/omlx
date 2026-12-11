@@ -1832,6 +1832,74 @@
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
                             <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
                                 <div class="flex items-center gap-3">
+                                    <i data-lucide="link" class="w-4 h-4 text-neutral-500"></i>
+                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.integrations.remote_media.section_label') }}</span>
+                                </div>
+                            </div>
+                            <div class="divide-y divide-neutral-100">
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.remote_media.mode') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.remote_media.mode_hint') }}</p>
+                                    </div>
+                                    <select x-model="globalSettings.integrations.remote_media_url_mode"
+                                            @change="saveIntegrationSettings()"
+                                            class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        <option value="disabled">{{ t('settings.integrations.remote_media.mode_disabled') }}</option>
+                                        <option value="https">{{ t('settings.integrations.remote_media.mode_https') }}</option>
+                                        <option value="http_https">{{ t('settings.integrations.remote_media.mode_http_https') }}</option>
+                                    </select>
+                                </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.remote_media.max_size') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.remote_media.max_size_hint') }}</p>
+                                    </div>
+                                    <div class="flex items-center gap-2">
+                                        <input type="number"
+                                               min="1"
+                                               x-model.number="globalSettings.integrations.remote_media_max_size_mb"
+                                               @change="saveIntegrationSettings()"
+                                               :disabled="globalSettings.integrations.remote_media_url_mode === 'disabled'"
+                                               class="w-24 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all disabled:opacity-40">
+                                        <span class="text-sm text-neutral-400">MB</span>
+                                    </div>
+                                </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.remote_media.cache_ttl') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.remote_media.cache_ttl_hint') }}</p>
+                                    </div>
+                                    <div class="flex items-center gap-2">
+                                        <input type="number"
+                                               min="0"
+                                               x-model.number="globalSettings.integrations.remote_media_cache_ttl_minutes"
+                                               @change="saveIntegrationSettings()"
+                                               :disabled="globalSettings.integrations.remote_media_url_mode === 'disabled'"
+                                               class="w-24 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all disabled:opacity-40">
+                                        <span class="text-sm text-neutral-400">{{ t('settings.integrations.remote_media.minutes') }}</span>
+                                    </div>
+                                </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.remote_media.cache_size') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.remote_media.cache_size_hint') }}</p>
+                                    </div>
+                                    <div class="flex items-center gap-2">
+                                        <input type="number"
+                                               min="1"
+                                               x-model.number="globalSettings.integrations.remote_media_cache_max_size_mb"
+                                               @change="saveIntegrationSettings()"
+                                               :disabled="globalSettings.integrations.remote_media_url_mode === 'disabled'"
+                                               class="w-24 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all disabled:opacity-40">
+                                        <span class="text-sm text-neutral-400">MB</span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
+                            <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
+                                <div class="flex items-center gap-3">
                                     <i data-lucide="audio-lines" class="w-4 h-4 text-neutral-500"></i>
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.integrations.macos_say.section_label') }}</span>
                                 </div>

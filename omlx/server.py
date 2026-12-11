@@ -97,6 +97,7 @@ from .api.anthropic_utils import (
 )
 from .api.anthropic_web_search import maybe_handle_anthropic_web_search
 from .api.body_limit import RequestBodySizeLimitMiddleware
+from .api.remote_media import resolve_remote_media
 from .api.embedding_models import (
     EmbeddingData,
     EmbeddingRequest,
@@ -4282,6 +4283,7 @@ async def create_embeddings(
     # eviction-proof lease is taken inside _build_embeddings, which is where
     # the engine is used (the StreamingResponse runs that coroutine later).
     await get_embedding_engine(request.model)
+    await resolve_remote_media([request.items, request.input], _server_state.global_settings)
 
     if request.items is not None:
         embedding_inputs = normalize_embedding_items(request.items)
@@ -4432,6 +4434,7 @@ async def create_rerank(
     # Validate the model up front (resolves + loads + type-checks). The
     # eviction-proof lease is held only around the actual rerank() call below.
     await get_reranker_engine(request.model)
+    await resolve_remote_media([request.query, request.documents], _server_state.global_settings)
 
     # Preserve original structure for the engine (multimodal rerankers need
     # dicts with 'image'), but keep a normalized text view for logging and
@@ -5252,6 +5255,7 @@ async def create_chat_completion(
         return await _create_markitdown_chat_completion(request, http_request)
 
     request = await _preprocess_markitdown_files_for_llm(request)
+    await resolve_remote_media(request.messages, _server_state.global_settings)
 
     # Block inference during quantization to prevent GPU Metal errors
     if _server_state.oq_manager and _server_state.oq_manager.is_quantizing:
@@ -8321,6 +8325,7 @@ async def create_anthropic_message(
         f"messages={len(request.messages)}, stream={request.stream}, "
         f"max_tokens={request.max_tokens}"
     )
+    await resolve_remote_media(request.messages, _server_state.global_settings)
 
     web_search_response = await maybe_handle_anthropic_web_search(
         request, _server_state.global_settings
@@ -8609,6 +8614,8 @@ async def count_anthropic_tokens(
             status_code=503,
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
+
+    await resolve_remote_media(request.messages, _server_state.global_settings)
 
     lease = _LLMEngineLease()
     try:
@@ -8957,6 +8964,7 @@ async def create_response(
     logger.debug(
         f"Responses API request: model={request.model}, stream={request.stream}"
     )
+    await resolve_remote_media(request.input, _server_state.global_settings)
 
     load_start = time.perf_counter()
     lease = _LLMEngineLease()

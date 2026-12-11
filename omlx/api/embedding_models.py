@@ -17,8 +17,8 @@ class EmbeddingInputItem(BaseModel):
     """Structured input item for multimodal embeddings."""
 
     text: Optional[str] = None
-    # Image values are request-facing and must be inline data URIs. Remote URLs
-    # and filesystem paths are rejected before processor-specific preparation.
+    # Image values must be inline data URIs; the request handler downloads
+    # remote URLs first when that setting is enabled. Filesystem paths are rejected.
     image: Optional[str] = None
     # Audio values follow the chat input_audio rule: a base64 data URI or bare
     # base64, never a URL or filesystem path.

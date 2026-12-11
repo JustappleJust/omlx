@@ -596,6 +596,7 @@ VALID_MEMORY_GUARD_TIERS: set[str] = {"safe", "balanced", "aggressive", "custom"
 
 # KV cache storage formats `splash serve --kv-format` accepts.
 SPLASH_KV_FORMATS = frozenset({"int8", "bf16", "nvfp4"})
+REMOTE_MEDIA_URL_MODES = ("disabled", "https", "http_https")
 # Activation precisions `splash serve --activations` accepts (Splash 1.6.1+).
 SPLASH_ACTIVATIONS = frozenset({"auto", "bf16"})
 # `splash serve --max-concurrent-requests` accepts 1-8.
@@ -1056,6 +1057,10 @@ class IntegrationSettings:
     web_search_content_mode: str = "snippet"  # "snippet" | "full"
     web_search_content_truncate: bool = True
     web_search_content_max_chars: int = 20000
+    remote_media_url_mode: str = "disabled"  # see REMOTE_MEDIA_URL_MODES
+    remote_media_max_size_mb: int = 20
+    remote_media_cache_ttl_minutes: int = 60  # 0 disables the cache
+    remote_media_cache_max_size_mb: int = 1024
     # External engines: Splash (omlx/engine/splash.py). An empty path means
     # oMLX looks for an installed launcher itself.
     splash_path: str | None = None
@@ -1097,6 +1102,10 @@ class IntegrationSettings:
             "web_search_content_mode": self.web_search_content_mode,
             "web_search_content_truncate": self.web_search_content_truncate,
             "web_search_content_max_chars": self.web_search_content_max_chars,
+            "remote_media_url_mode": self.remote_media_url_mode,
+            "remote_media_max_size_mb": self.remote_media_max_size_mb,
+            "remote_media_cache_ttl_minutes": self.remote_media_cache_ttl_minutes,
+            "remote_media_cache_max_size_mb": self.remote_media_cache_max_size_mb,
             "splash_path": self.splash_path,
             "splash_kv_format": self.splash_kv_format,
             "splash_activations": self.splash_activations,
@@ -1145,6 +1154,14 @@ class IntegrationSettings:
             ),
             web_search_content_max_chars=data.get(
                 "web_search_content_max_chars", 20000
+            ),
+            remote_media_url_mode=data.get("remote_media_url_mode", "disabled"),
+            remote_media_max_size_mb=data.get("remote_media_max_size_mb", 20),
+            remote_media_cache_ttl_minutes=data.get(
+                "remote_media_cache_ttl_minutes", 60
+            ),
+            remote_media_cache_max_size_mb=data.get(
+                "remote_media_cache_max_size_mb", 1024
             ),
             splash_path=data.get("splash_path") or None,
             splash_kv_format=data.get("splash_kv_format", "int8"),
@@ -2063,6 +2080,16 @@ class GlobalSettings:
             errors.append("markitdown_max_file_size_mb must be > 0")
         if self.integrations.markitdown_max_files_per_request <= 0:
             errors.append("markitdown_max_files_per_request must be > 0")
+        if self.integrations.remote_media_url_mode not in REMOTE_MEDIA_URL_MODES:
+            errors.append(
+                f"remote_media_url_mode must be one of {list(REMOTE_MEDIA_URL_MODES)}"
+            )
+        if self.integrations.remote_media_max_size_mb <= 0:
+            errors.append("remote_media_max_size_mb must be > 0")
+        if self.integrations.remote_media_cache_ttl_minutes < 0:
+            errors.append("remote_media_cache_ttl_minutes must be >= 0")
+        if self.integrations.remote_media_cache_max_size_mb <= 0:
+            errors.append("remote_media_cache_max_size_mb must be > 0")
         if not str(self.integrations.markitdown_pdf_processing_engine or "").strip():
             errors.append("markitdown_pdf_processing_engine must not be empty")
         if self.integrations.splash_kv_format not in SPLASH_KV_FORMATS:

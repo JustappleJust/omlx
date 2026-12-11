@@ -2517,5 +2517,18 @@
   "cluster.device_card.helper_ready": "{name} can speed up long prompts for models on this Mac.",
   "modal.model_settings.dflash_conflict_mtp": "Disable Lightning MTP first.",
   "modal.model_settings.dflash_conflict_vlm_mtp": "Disable VLM MTP first.",
-  "modal.model_settings.sampling_parameters": "Sampling Parameters"
+  "modal.model_settings.sampling_parameters": "Sampling Parameters",
+  "settings.integrations.remote_media.section_label": "リモートメディア URL",
+  "settings.integrations.remote_media.mode": "リモート URL 入力",
+  "settings.integrations.remote_media.mode_hint": "API リクエストで画像や動画を http(s) URL として渡せるようにします。サーバーがダウンロードします。ローカルおよびプライベートネットワークのアドレスは常にブロックされます。",
+  "settings.integrations.remote_media.mode_disabled": "無効",
+  "settings.integrations.remote_media.mode_https": "HTTPS のみ",
+  "settings.integrations.remote_media.mode_http_https": "HTTP と HTTPS",
+  "settings.integrations.remote_media.max_size": "最大ダウンロードサイズ",
+  "settings.integrations.remote_media.max_size_hint": "これより大きいリモートファイルを拒否します。画像アップロードの上限も適用されます。",
+  "settings.integrations.remote_media.cache_ttl": "キャッシュ保持時間",
+  "settings.integrations.remote_media.cache_ttl_hint": "ダウンロードしたファイルを SSD キャッシュにこの時間保持し、会話内で同じ URL を再取得しないようにします。0 でキャッシュを無効にします。",
+  "settings.integrations.remote_media.cache_size": "キャッシュ容量上限",
+  "settings.integrations.remote_media.cache_size_hint": "この容量を超えると、最も長く使われていないファイルから削除されます。",
+  "settings.integrations.remote_media.minutes": "分"
 }

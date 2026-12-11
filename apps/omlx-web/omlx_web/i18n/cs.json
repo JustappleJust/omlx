@@ -2517,5 +2517,18 @@
   "cluster.device_card.helper_ready": "{name} can speed up long prompts for models on this Mac.",
   "modal.model_settings.dflash_conflict_mtp": "Disable Lightning MTP first.",
   "modal.model_settings.dflash_conflict_vlm_mtp": "Disable VLM MTP first.",
-  "modal.model_settings.sampling_parameters": "Sampling Parameters"
+  "modal.model_settings.sampling_parameters": "Sampling Parameters",
+  "settings.integrations.remote_media.section_label": "Vzdálené URL médií",
+  "settings.integrations.remote_media.mode": "Vstupy přes vzdálené URL",
+  "settings.integrations.remote_media.mode_hint": "Umožní požadavkům API předávat obrázky a videa jako http(s) URL. Server je stáhne; místní a privátní síťové adresy jsou vždy blokovány.",
+  "settings.integrations.remote_media.mode_disabled": "Vypnuto",
+  "settings.integrations.remote_media.mode_https": "Pouze HTTPS",
+  "settings.integrations.remote_media.mode_http_https": "HTTP a HTTPS",
+  "settings.integrations.remote_media.max_size": "Max. velikost stahování",
+  "settings.integrations.remote_media.max_size_hint": "Odmítne větší vzdálené soubory. Limit nahrávání obrázků stále platí.",
+  "settings.integrations.remote_media.cache_ttl": "Doba uložení v mezipaměti",
+  "settings.integrations.remote_media.cache_ttl_hint": "Stažené soubory se po tuto dobu uchovají v SSD mezipaměti, aby se opakované URL v konverzaci nestahovaly znovu. 0 mezipaměť vypne.",
+  "settings.integrations.remote_media.cache_size": "Limit velikosti mezipaměti",
+  "settings.integrations.remote_media.cache_size_hint": "Po překročení se odstraní nejdéle nepoužité soubory.",
+  "settings.integrations.remote_media.minutes": "min"
 }

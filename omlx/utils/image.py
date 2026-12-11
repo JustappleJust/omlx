@@ -65,7 +65,8 @@ def get_max_image_side_length() -> int:
 
 _IMAGE_INPUT_ERROR = (
     "Image inputs must be base64 data URIs "
-    "(data:image/...;base64,...). Remote URLs and local file paths are not supported."
+    "(data:image/...;base64,...). Remote URLs need remote media URLs enabled "
+    "in the server settings; local file paths are not supported."
 )
 _AUDIO_INPUT_ERROR = (
     "input_audio.data must be a base64 string or base64 data URI. "

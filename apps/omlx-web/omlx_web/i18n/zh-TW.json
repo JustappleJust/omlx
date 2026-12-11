@@ -2517,5 +2517,18 @@
   "cluster.device_card.helper_ready": "{name} can speed up long prompts for models on this Mac.",
   "modal.model_settings.dflash_conflict_mtp": "Disable Lightning MTP first.",
   "modal.model_settings.dflash_conflict_vlm_mtp": "Disable VLM MTP first.",
-  "modal.model_settings.sampling_parameters": "Sampling Parameters"
+  "modal.model_settings.sampling_parameters": "Sampling Parameters",
+  "settings.integrations.remote_media.section_label": "遠端媒體 URL",
+  "settings.integrations.remote_media.mode": "遠端 URL 輸入",
+  "settings.integrations.remote_media.mode_hint": "允許 API 請求以 http(s) URL 傳入圖片與影片，由伺服器下載。本機與內網位址一律封鎖。",
+  "settings.integrations.remote_media.mode_disabled": "停用",
+  "settings.integrations.remote_media.mode_https": "僅限 HTTPS",
+  "settings.integrations.remote_media.mode_http_https": "HTTP 與 HTTPS",
+  "settings.integrations.remote_media.max_size": "最大下載大小",
+  "settings.integrations.remote_media.max_size_hint": "拒絕超過此大小的遠端檔案。圖片上傳上限仍然適用。",
+  "settings.integrations.remote_media.cache_ttl": "快取時間",
+  "settings.integrations.remote_media.cache_ttl_hint": "在 SSD 快取中保留已下載的檔案，避免對話中重複的 URL 再次下載。設為 0 即停用快取。",
+  "settings.integrations.remote_media.cache_size": "快取容量上限",
+  "settings.integrations.remote_media.cache_size_hint": "超過此空間時會先移除最久未使用的檔案。",
+  "settings.integrations.remote_media.minutes": "分鐘"
 }
