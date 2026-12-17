@@ -307,6 +307,8 @@ def to_chat_request(
             )
         else:
             structured_outputs = json_output_options(config.response_json_schema)
+    thinking = config.thinking_config
+    level = thinking.thinking_level
     return ChatCompletionRequest(
         model=model,
         messages=_chat_messages(request),
@@ -327,8 +329,14 @@ def to_chat_request(
         stop=config.stop_sequences,
         structured_outputs=structured_outputs,
         stream_options=StreamOptions(include_usage=True),
-        thinking_budget=config.thinking_config.thinking_budget,
-        enable_thinking=False if config.thinking_config.thinking_budget == 0 else None,
+        thinking_budget=thinking.thinking_budget,
+        enable_thinking=False if thinking.thinking_budget == 0 else None,
+        reasoning_effort=(
+            level.lower()
+            if level not in (None, "THINKING_LEVEL_UNSPECIFIED")
+            and thinking.thinking_budget != 0
+            else None
+        ),
     )
 
 

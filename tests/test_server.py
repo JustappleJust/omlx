@@ -2115,6 +2115,39 @@ def test_gemini_generate_and_count_share_the_prepared_prompt(gemini_chat_client)
     assert engine._apply_chat_template.call_count == 2
 
 
+@pytest.mark.parametrize(
+    ("thinking_config", "effort"),
+    [
+        ({"thinkingLevel": "MINIMAL"}, "minimal"),
+        ({"thinkingLevel": "LOW"}, "low"),
+        ({"thinkingLevel": "MEDIUM"}, "medium"),
+        ({"thinkingLevel": "high"}, "high"),
+        ({"thinking_level": "XHIGH"}, "xhigh"),
+        ({"thinkingLevel": "THINKING_LEVEL_UNSPECIFIED"}, None),
+        ({"thinkingLevel": "HIGH", "thinkingBudget": 0}, None),
+    ],
+)
+def test_gemini_generate_forwards_thinking_level(
+    gemini_chat_client, thinking_config, effort
+):
+    client, engine = gemini_chat_client
+    response = client.post(
+        "/v1beta/models/local/chat:generateContent",
+        json={
+            "contents": [{"parts": [{"text": "Hi"}]}],
+            "generationConfig": {"thinkingConfig": thinking_config},
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["candidates"][0]["content"]["parts"] == [{"text": "Done."}]
+    options = engine.chat.call_args.kwargs
+    template = options.get("chat_template_kwargs", {})
+    assert template.get("reasoning_effort") == effort
+    if thinking_config.get("thinkingBudget") == 0:
+        assert options["thinking_budget"] == 0
+        assert template["enable_thinking"] is False
+
+
 @pytest.mark.parametrize("sse", [False, True])
 def test_gemini_generate_stream_has_native_frames(gemini_chat_client, sse):
     client, _ = gemini_chat_client

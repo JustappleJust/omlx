@@ -13,6 +13,7 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    field_validator,
     model_validator,
 )
 from pydantic.alias_generators import to_camel
@@ -168,7 +169,17 @@ class _ThinkingConfig(_WireModel):
 
     include_thoughts: bool = False
     thinking_budget: int | None = Field(default=None, ge=0)
-    thinking_level: Literal["THINKING_LEVEL_UNSPECIFIED"] | None = None
+    thinking_level: (
+        Literal[
+            "THINKING_LEVEL_UNSPECIFIED", "MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"
+        ]
+        | None
+    ) = None
+
+    @field_validator("thinking_level", mode="before")
+    @classmethod
+    def _normalize_level(cls, value: object) -> object:
+        return value.upper() if isinstance(value, str) else value
 
 
 class _TextResponseFormat(_WireModel):
