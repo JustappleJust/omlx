@@ -25,6 +25,7 @@ import socket
 import sys
 from pathlib import Path
 
+from . import logging_config
 from ._version import __version__
 from .torch_runtime import latest_transformers, torch_runtime
 
@@ -251,13 +252,6 @@ def serve_command(args):
         burst_decode_env,
         init_settings,
     )
-    from .logging_config import (
-        AdminStatsAccessFilter,
-        configure_file_logging,
-        console_log_level,
-        discard_unwatched_output,
-        is_console_handler,
-    )
 
     process_title.set_process_title()
 
@@ -300,8 +294,8 @@ def serve_command(args):
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
     for handler in logging.getLogger().handlers:
-        if is_console_handler(handler):
-            handler.setLevel(console_log_level(log_level))
+        if logging_config.is_console_handler(handler):
+            handler.setLevel(logging_config.console_log_level(log_level))
     # Set omlx loggers
     for name in [
         "omlx",
@@ -315,8 +309,7 @@ def serve_command(args):
     ]:
         logging.getLogger(name).setLevel(log_level)
 
-    # Suppress repetitive admin stats access logs
-    logging.getLogger("uvicorn.access").addFilter(AdminStatsAccessFilter())
+    logging_config.configure_access_logging()
 
     # Suppress noisy third-party loggers unless trace level
     if log_level > TRACE:
@@ -382,7 +375,7 @@ def serve_command(args):
     # Configure file logging (writes to {base_path}/logs/server.log)
     log_dir = settings.logging.get_log_dir(settings.base_path)
     if settings.logging.save_to_disk:
-        configure_file_logging(
+        logging_config.configure_file_logging(
             log_dir=log_dir,
             level=settings.server.log_level,
             include_request_id=True,
@@ -460,7 +453,7 @@ def serve_command(args):
         )
 
     if not settings.logging.save_to_disk:
-        discard_unwatched_output()
+        logging_config.discard_unwatched_output()
 
     # Read by omlx.server at import time.
     if getattr(args, "headless", False):

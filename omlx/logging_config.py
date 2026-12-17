@@ -17,6 +17,9 @@ from contextvars import ContextVar
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Optional
+from urllib.parse import unquote_plus
+
+from .api.gemini_errors import is_gemini_path
 
 # Context variable for request ID tracking
 _request_id: ContextVar[Optional[str]] = ContextVar("request_id", default=None)
@@ -33,6 +36,28 @@ class RequestContextFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         """Add request_id attribute to log record."""
         record.request_id = _request_id.get() or "-"
+        return True
+
+
+class GeminiAPIKeyAccessFilter(logging.Filter):
+    """Redact Gemini query credentials from Uvicorn HTTP access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Uvicorn's access formatter unpacks the five HTTP log arguments.
+        args = record.args
+        if not isinstance(args, tuple) or len(args) != 5:
+            return True
+        client, method, target, http_version, status = args
+        path, separator, query = target.partition("?")
+        if not query or not is_gemini_path(path):
+            return True
+        fields = query.split("&")
+        for index, field in enumerate(fields):
+            name, equals, _ = field.partition("=")
+            if equals and unquote_plus(name) == "key":
+                fields[index] = name + "=[REDACTED]"
+        redacted_target = path + separator + "&".join(fields)
+        record.args = (client, method, redacted_target, http_version, status)
         return True
 
 
@@ -86,6 +111,13 @@ def get_request_id() -> Optional[str]:
 def set_request_id(request_id: Optional[str]) -> None:
     """Set the current request ID in context."""
     _request_id.set(request_id)
+
+
+def configure_access_logging() -> None:
+    """Install filters before Uvicorn formats HTTP access records."""
+    access_logger = logging.getLogger("uvicorn.access")
+    access_logger.addFilter(GeminiAPIKeyAccessFilter())
+    access_logger.addFilter(AdminStatsAccessFilter())
 
 
 def configure_logging(
@@ -142,7 +174,7 @@ def configure_logging(
     # Set specific loggers
     logging.getLogger("omlx").setLevel(log_level)
     logging.getLogger("uvicorn").setLevel(log_level)
-    logging.getLogger("uvicorn.access").addFilter(AdminStatsAccessFilter())
+    configure_access_logging()
 
     # Suppress noisy third-party loggers unless trace level
     third_party_level = log_level if log_level <= 5 else logging.INFO

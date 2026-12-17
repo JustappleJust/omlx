@@ -5,8 +5,12 @@ import logging
 import subprocess
 import sys
 
+import pytest
+from uvicorn.logging import AccessFormatter
+
 from omlx.logging_config import (
     AdminStatsAccessFilter,
+    GeminiAPIKeyAccessFilter,
     console_log_level,
     is_console_handler,
 )
@@ -62,6 +66,35 @@ class TestAdminStatsAccessFilter:
             '127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200'
         )
         assert self.filter.filter(record) is True
+
+
+@pytest.mark.parametrize(
+    "target, logged_target",
+    [
+        (
+            "/v1beta/models/org/model?alt=sse&key=a%2B+b&k%65y=c=d&other=%2f",
+            "/v1beta/models/org/model?alt=sse&key=[REDACTED]&k%65y=[REDACTED]&other=%2f",
+        ),
+        ("/v1beta?%6Bey=secret", "/v1beta?%6Bey=[REDACTED]"),
+        ("/v1beta-old?key=ordinary", "/v1beta-old?key=ordinary"),
+    ],
+)
+def test_gemini_access_log_redacts_query_keys(target, logged_target):
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:1234", "GET", target, "1.1", 200),
+        None,
+    )
+    formatter = AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s')
+    assert GeminiAPIKeyAccessFilter().filter(record)
+    assert (
+        formatter.format(record)
+        == f'127.0.0.1:1234 - "GET {logged_target} HTTP/1.1" 200 OK'
+    )
 
 
 def test_supervised_console_keeps_warnings_only(monkeypatch, tmp_path):

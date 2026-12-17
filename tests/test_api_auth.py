@@ -29,6 +29,7 @@ def _mock_request(headers=None):
     """Create a mock FastAPI request with given headers."""
     req = MagicMock()
     req.headers = headers or {}
+    req.url = URL("http://127.0.0.1/v1/models")
     return req
 
 

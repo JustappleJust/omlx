@@ -40,7 +40,11 @@ def test_find_non_finite_embeddings_accepts_array_like_rows():
 
 
 def _post_embeddings(
-    embeddings: list[list[float]], *, keepalive=False, encoding_format="float"
+    embeddings: list[list[float]],
+    *,
+    keepalive=False,
+    encoding_format="float",
+    gemini=False,
 ):
     engine = MagicMock()
 
@@ -70,6 +74,23 @@ def _post_embeddings(
         patch("omlx.server.get_server_metrics", return_value=MagicMock()),
     ):
         client = TestClient(app)
+        if gemini:
+            return client.post(
+                "/v1beta/models/local/emb:batchEmbedContents",
+                json={
+                    "requests": [
+                        {
+                            "model": "models/local/emb",
+                            "content": {"parts": [{"text": "short"}]},
+                            "embedContentConfig": {"outputDimensionality": 1},
+                        },
+                        {
+                            "model": "models/local/emb",
+                            "content": {"parts": [{"text": "longer"}]},
+                        },
+                    ]
+                },
+            )
         return client.post(
             "/v1/embeddings",
             json={
@@ -125,3 +146,25 @@ def test_finite_keepalive_matches_fast_response(encoding_format):
 
     assert slow.status_code == fast.status_code == 200
     assert slow.json() == fast.json()
+
+
+def test_gemini_batch_embeddings_truncate_without_renormalizing():
+    response = _post_embeddings([[0.1, 0.2], [0.3, 0.4]], gemini=True)
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "embeddings": [
+            {"values": [0.1], "shape": [1]},
+            {"values": [0.3, 0.4], "shape": [2]},
+        ],
+        "usageMetadata": {"promptTokenCount": 4},
+    }
+
+
+def test_gemini_batch_embeddings_report_non_finite_error():
+    response = _post_embeddings(
+        [[0.1, 0.2], [math.nan, 0.4]], gemini=True, keepalive=True
+    )
+    assert response.status_code == 200
+    error = response.json()["error"]
+    assert (error["code"], error["status"]) == (500, "INTERNAL")
+    assert "non-finite" in error["message"]

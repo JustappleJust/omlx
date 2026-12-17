@@ -112,6 +112,8 @@ from .api.embedding_utils import (
     normalize_input,
     truncate_embedding,
 )
+from .api.gemini_errors import gemini_error_body, is_gemini_path
+from .api.gemini_routes import router as gemini_router
 from .api.grammar import compile_qwen4_grammar, with_tool_call_alternative
 from .api.image_routes import generation_router as image_generation_router
 from .api.image_routes import router as image_router
@@ -255,6 +257,7 @@ from .exceptions import (
     RequestAbortedError,
     SchedulerQueueFullError,
 )
+from .logging_config import configure_access_logging
 from .model_settings import (
     ModelSettings,
     forced_ct_keys,
@@ -262,6 +265,7 @@ from .model_settings import (
     specprefill_draft,
 )
 from .models.decision import DecisionContextLengthError, DecisionRequestError
+from .models.embedding import EmbeddingOutput
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.grammar import compile_answer_grammar
 from .patches.specprefill import DEFAULT_KEEP_RATE, DEFAULT_THRESHOLD
@@ -428,6 +432,10 @@ async def verify_api_key(
         api_key_value = credentials.credentials
     else:
         api_key_value = request.headers.get("x-api-key")
+        if api_key_value is None and is_gemini_path(request.url.path):
+            api_key_value = request.headers.get("x-goog-api-key")
+            if api_key_value is None:
+                api_key_value = request.query_params.get("key")
         if api_key_value is None:
             raise HTTPException(status_code=401, detail="API key required")
 
@@ -849,6 +857,7 @@ from .api.websearch_routes import set_global_settings_getter as _set_websearch_s
 _set_websearch_settings(lambda: _server_state.global_settings)
 app.include_router(websearch_router, dependencies=[Depends(verify_inference_api_key)])
 
+app.include_router(gemini_router, dependencies=[Depends(verify_inference_api_key)])
 app.include_router(image_router, dependencies=[Depends(verify_inference_api_key)])
 if mflux_available():
     app.include_router(
@@ -1032,7 +1041,7 @@ def _is_api_route(request: FastAPIRequest) -> bool:
     """
 
     path = request.url.path
-    return path.startswith("/v1/") or path in _ROOT_API_ROUTES
+    return path.startswith("/v1/") or is_gemini_path(path) or path in _ROOT_API_ROUTES
 
 
 def _openai_error_body(message, status_code: int, param=None, code=None) -> dict:
@@ -1054,6 +1063,8 @@ def _is_anthropic_route(request: FastAPIRequest) -> bool:
 def _error_body_for(
     request: FastAPIRequest, message, status_code: int, *, param=None, code=None
 ) -> dict:
+    if is_gemini_path(request.url.path):
+        return gemini_error_body(message, status_code)
     if not _is_api_route(request):
         return {"detail": message}
     content = _openai_error_body(message, status_code, param=param, code=code)
@@ -1104,22 +1115,26 @@ async def starlette_http_exception_handler(
 async def validation_exception_handler(
     request: FastAPIRequest, exc: RequestValidationError
 ):
-    """Log request validation errors (422, or 400 on Anthropic routes)."""
-    status_code = 400 if _is_anthropic_route(request) else 422
+    """Log request validation errors using the route's status convention."""
+    gemini = is_gemini_path(request.url.path)
+    status_code = 400 if gemini or _is_anthropic_route(request) else 422
+    errors = exc.errors()
+    parts = [
+        (
+            f"{' -> '.join(map(str, err['loc']))}: {err['msg']}"
+            if err["loc"]
+            else err["msg"]
+        )
+        for err in errors
+    ]
     logger.warning(
         "%s %s → %d: %s",
         request.method,
         request.url.path,
         status_code,
-        exc.errors(),
+        parts if gemini else errors,
     )
     if _is_api_route(request):
-        errors = exc.errors()
-        parts = []
-        for err in errors:
-            loc = " -> ".join(str(x) for x in err.get("loc", []))
-            msg = err.get("msg", "")
-            parts.append(f"{loc}: {msg}" if loc else msg)
         detail_str = "; ".join(parts)
         param = errors[0].get("loc", [None])[-1] if errors else None
         content = _error_body_for(request, detail_str, status_code, param=param)
@@ -1274,7 +1289,9 @@ async def prefill_memory_exceeded_handler(
         status_code,
         detail,
     )
-    if _is_api_route(request):
+    if is_gemini_path(request.url.path):
+        content = gemini_error_body(detail, status_code)
+    elif _is_api_route(request):
         # code="prefill_memory_exceeded" lets OpenAI-SDK clients branch
         # on the failure mode. Without it, "context window too small"
         # and "host has no memory headroom" both surface as
@@ -1357,6 +1374,7 @@ class DebugRequestLoggingMiddleware:
             scope["type"] != "http"
             or not logger.isEnabledFor(5)
             or scope.get("method") != "POST"
+            or is_gemini_path(scope["path"])
             or scope["path"].startswith(
                 ("/admin/", scope.get("root_path", "") + "/admin/")
             )
@@ -3223,6 +3241,7 @@ async def _with_sse_keepalive(
     interval: float = 10.0,
     disconnect_poll: float = 2.0,
     keepalive_chunk: str | Callable[[], str | None] | None = _KEEPALIVE_COMMENT,
+    error_chunk: Callable[[Exception], str] | None = None,
 ) -> AsyncIterator[str]:
     """Wrap an SSE generator to send periodic keepalive frames.
 
@@ -3312,6 +3331,9 @@ async def _with_sse_keepalive(
                 try:
                     result = task.result()
                 except Exception as e:
+                    if error_chunk is not None:
+                        yield error_chunk(e)
+                        return
                     if isinstance(e, PrefillMemoryExceededError):
                         logger.warning(f"SSE generator prefill rejected: {e}")
                         error_data = _prefill_memory_openai_error_body(e)
@@ -3382,6 +3404,8 @@ async def _with_json_keepalive(
     coro_or_task,
     interval: float = 10.0,
     disconnect_poll: float = 2.0,
+    *,
+    gemini: bool = False,
 ) -> AsyncIterator[str]:
     """Send keepalive spaces while waiting for a coroutine or task.
 
@@ -3432,11 +3456,21 @@ async def _with_json_keepalive(
             result = task.result()
         except PrefillMemoryExceededError as e:
             logger.warning(f"JSON keepalive prefill rejected: {e}")
-            yield json.dumps(_prefill_memory_openai_error_body(e))
+            body = (
+                gemini_error_body(_prefill_memory_error_detail(e), 400)
+                if gemini
+                else _prefill_memory_openai_error_body(e)
+            )
+            yield json.dumps(body)
             return
         except RequestAbortedError as e:
             logger.warning("JSON keepalive request aborted: %s", e)
-            yield json.dumps(_openai_error_body(str(e), 409))
+            body = (
+                gemini_error_body(str(e), 409)
+                if gemini
+                else _openai_error_body(str(e), 409)
+            )
+            yield json.dumps(body)
             return
         except HTTPException as e:
             # Headers are already sent; preserve the API error in the body.
@@ -3444,7 +3478,9 @@ async def _with_json_keepalive(
                 "JSON keepalive request failed (%d): %s", e.status_code, e.detail
             )
             yield json.dumps(
-                _openai_error_body(
+                gemini_error_body(e.detail, e.status_code)
+                if gemini
+                else _openai_error_body(
                     e.detail, e.status_code, code=getattr(e, "code", None)
                 )
             )
@@ -3478,6 +3514,7 @@ async def _json_response_or_keepalive(
     media_type: str = "application/json",
     headers: dict | None = None,
     lease: "_LLMEngineLease | None" = None,
+    gemini: bool = False,
 ) -> Response:
     """Resolve a non-streaming JSON-body coroutine, preferring a real HTTP
     status code over the keepalive-streaming fallback.
@@ -3520,12 +3557,16 @@ async def _json_response_or_keepalive(
             logger.warning(f"JSON keepalive prefill rejected (fast path): {e}")
             return JSONResponse(
                 status_code=400,
-                content=_prefill_memory_openai_error_body(e),
+                content=(
+                    gemini_error_body(_prefill_memory_error_detail(e), 400)
+                    if gemini
+                    else _prefill_memory_openai_error_body(e)
+                ),
                 headers=headers,
             )
         return Response(content=result, media_type=media_type, headers=headers)
 
-    generator = _with_json_keepalive(http_request, task)
+    generator = _with_json_keepalive(http_request, task, gemini=gemini)
     if lease is not None:
         generator = _release_after_stream(generator, lease)
     return StreamingResponse(generator, media_type=media_type, headers=headers)
@@ -4315,13 +4356,7 @@ async def create_embeddings(
     - float or base64 encoding format
     - Optional dimension reduction (with renormalization)
     """
-    oq_manager = getattr(_server_state, "oq_manager", None)
-    if oq_manager and oq_manager.is_quantizing:
-        raise HTTPException(
-            status_code=503,
-            detail="Server is busy with oQ quantization. Please try again after quantization completes.",
-        )
-
+    _check_embedding_inference_available()
     # Validate the model up front (resolves + loads + type-checks) so a bad
     # model still 400/404s before we start the streaming response. The actual
     # eviction-proof lease is taken inside _build_embeddings, which is where
@@ -4342,54 +4377,8 @@ async def create_embeddings(
     max_length = get_embedding_max_length(request.model, request.max_length)
 
     async def _build_embeddings():
-        start_time = time.perf_counter()
-        try:
-            async with acquire_embedding_engine(request.model) as engine:
-                output = await engine.embed(
-                    embedding_inputs,
-                    max_length=max_length,
-                    truncation=request.truncation,
-                )
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        except TypeError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-
-        elapsed = time.perf_counter() - start_time
-        resolved_model = resolve_model_id(request.model) or request.model
-
-        # A NaN/Inf vector has no JSON representation: FastAPI would ship it
-        # as null-filled arrays inside a 200, and a RAG pipeline stores the
-        # corrupt vectors without noticing. Fail the request instead.
-        non_finite = find_non_finite_embeddings(output.embeddings)
-        if non_finite:
-            logger.error(
-                f"Embedding: model={resolved_model} returned non-finite values "
-                f"for input item(s) {non_finite} of {len(embedding_inputs)}"
-            )
-            raise HTTPException(
-                status_code=500,
-                detail=(
-                    "Embedding model returned non-finite (NaN/Inf) values for "
-                    f"input item(s) {non_finite}. The response was rejected "
-                    "instead of returning null vectors; try sending the affected "
-                    "inputs one per request or batching inputs of equal length."
-                ),
-            )
-
-        logger.info(
-            f"Embedding: model={resolved_model}, "
-            f"{len(embedding_inputs)} inputs, {output.dimensions} dims, "
-            f"{output.total_tokens} tokens, max_length={max_length}, "
-            f"truncation={request.truncation} in {elapsed:.3f}s"
-        )
-        get_server_metrics().record_request_complete(
-            prompt_tokens=output.total_tokens,
-            completion_tokens=0,
-            cached_tokens=0,
-            prefill_duration=elapsed,
-            model_id=resolved_model,
-            request_duration=elapsed,
+        output = await _run_embedding_batch(
+            request.model, embedding_inputs, max_length, request.truncation
         )
 
         data = []
@@ -4419,6 +4408,71 @@ async def create_embeddings(
         ).model_dump_json()
 
     return await _json_response_or_keepalive(http_request, _build_embeddings())
+
+
+def _check_embedding_inference_available() -> None:
+    oq_manager = getattr(_server_state, "oq_manager", None)
+    if oq_manager and oq_manager.is_quantizing:
+        raise HTTPException(
+            status_code=503,
+            detail="Server is busy with oQ quantization. Please try again after quantization completes.",
+        )
+
+
+async def _run_embedding_batch(
+    model: str,
+    embedding_inputs: list[str | dict[str, str]],
+    max_length: int | None,
+    truncation: bool,
+) -> EmbeddingOutput:
+    start_time = time.perf_counter()
+    try:
+        async with acquire_embedding_engine(model) as engine:
+            output = await engine.embed(
+                embedding_inputs,
+                max_length=max_length,
+                truncation=truncation,
+            )
+    except (ValueError, TypeError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    elapsed = time.perf_counter() - start_time
+    resolved_model = resolve_model_id(model) or model
+
+    # A NaN/Inf vector has no JSON representation: FastAPI would ship it
+    # as null-filled arrays inside a 200, and a RAG pipeline stores the
+    # corrupt vectors without noticing. Fail the request instead.
+    non_finite = find_non_finite_embeddings(output.embeddings)
+    if non_finite:
+        logger.error(
+            f"Embedding: model={resolved_model} returned non-finite values "
+            f"for input item(s) {non_finite} of {len(embedding_inputs)}"
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Embedding model returned non-finite (NaN/Inf) values for "
+                f"input item(s) {non_finite}. The response was rejected "
+                "instead of returning null vectors; try sending the affected "
+                "inputs one per request or batching inputs of equal length."
+            ),
+        )
+
+    logger.info(
+        f"Embedding: model={resolved_model}, "
+        f"{len(embedding_inputs)} inputs, {output.dimensions} dims, "
+        f"{output.total_tokens} tokens, max_length={max_length}, "
+        f"truncation={truncation} in {elapsed:.3f}s"
+    )
+    get_server_metrics().record_request_complete(
+        prompt_tokens=output.total_tokens,
+        completion_tokens=0,
+        cached_tokens=0,
+        prefill_duration=elapsed,
+        model_id=resolved_model,
+        request_duration=elapsed,
+    )
+    return output
 
 
 # =============================================================================
@@ -4570,6 +4624,15 @@ async def create_systemone(
     }
     ```
     """
+    return await _serve_systemone(request, http_request)
+
+
+async def _serve_systemone(
+    request: SystemOneRequest,
+    http_request: FastAPIRequest,
+    *,
+    response_formatter: Callable[[dict], dict] | None = None,
+) -> Response:
     oq_manager = getattr(_server_state, "oq_manager", None)
     if oq_manager and oq_manager.is_quantizing:
         raise HTTPException(
@@ -4627,7 +4690,10 @@ async def create_systemone(
                     raise HTTPException(status_code=400, detail=str(e)) from e
 
         return await _json_response_or_keepalive(
-            http_request, _systemone_body(request, _decide(), lease), lease=lease
+            http_request,
+            _systemone_body(request, _decide(), lease, response_formatter),
+            lease=lease,
+            gemini=response_formatter is not None,
         )
     except BaseException:
         await lease.release()
@@ -4635,7 +4701,10 @@ async def create_systemone(
 
 
 async def _systemone_body(
-    request: SystemOneRequest, run, lease: _LLMEngineLease
+    request: SystemOneRequest,
+    run,
+    lease: _LLMEngineLease,
+    response_formatter: Callable[[dict], dict] | None,
 ) -> str:
     answers, input_tokens, cached_tokens, elapsed = await run
     resolved_model = _serving_model_id(lease, request.model)
@@ -4651,14 +4720,15 @@ async def _systemone_body(
         model_id=resolved_model,
         request_duration=elapsed,
     )
-    return json.dumps(
-        {
-            "model": request.model,
-            "answers": answers,
-            "usage": {"input_tokens": input_tokens, "output_tokens": 0},
-        },
-        ensure_ascii=False,
-    )
+    result = {
+        "model": request.model,
+        "answers": answers,
+        "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+    }
+    if response_formatter is not None:
+        result["usage"]["cached_tokens"] = cached_tokens
+        result = response_formatter(result)
+    return json.dumps(result, ensure_ascii=False)
 
 
 def _is_decision_model(model: str) -> bool:
@@ -5201,10 +5271,40 @@ def _engine_accepts_images(engine: BaseEngine) -> bool:
     )
 
 
+_GEMINI_MEDIA_TYPES = frozenset({"image_url", "input_audio"})
+
+
+def _validate_gemini_chat_media(
+    request: ChatCompletionRequest, engine: BaseEngine, *, count_only: bool
+) -> bool:
+    media_types = {
+        part["type"] if isinstance(part, dict) else part.type
+        for message in request.messages
+        if isinstance(message.content, list)
+        for part in message.content
+    } & _GEMINI_MEDIA_TYPES
+    if not media_types:
+        return False
+    if not _engine_accepts_images(engine) or (
+        media_types - {"image_url"} and not isinstance(engine, VLMBatchedEngine)
+    ):
+        raise InvalidRequestError(
+            "This model does not support the supplied inline media.", field="contents"
+        )
+    if count_only and type(engine) is not VLMBatchedEngine:
+        raise InvalidRequestError(
+            "This model cannot reliably count tokens for the supplied media.",
+            field="contents",
+        )
+    return True
+
+
 def _resolve_template_tools(
     request: ChatCompletionRequest,
     engine: BaseEngine,
     resolved_model: str | None,
+    *,
+    include_mcp: bool = True,
 ) -> list[dict] | None:
     """Return the request tools, plus exposed MCP tools, in template form."""
     # Merge MCP tools with user-provided tools unless the request explicitly
@@ -5221,7 +5321,12 @@ def _resolve_template_tools(
             )
         tools_disabled = True
     effective_tools = None if tools_disabled else request.tools
-    if _server_state.mcp_manager and not tools_disabled and mcp_tools_exposed():
+    if (
+        include_mcp
+        and _server_state.mcp_manager
+        and not tools_disabled
+        and mcp_tools_exposed()
+    ):
         # Convert Pydantic ToolDefinition models to dicts for merge_tools
         user_tools_dicts = (
             [t.model_dump() for t in request.tools] if request.tools else None
@@ -5290,14 +5395,29 @@ async def create_chat_completion(
     }
     ```
     """
+    return await _serve_chat_completion(request, http_request)
+
+
+async def _serve_chat_completion(
+    request: ChatCompletionRequest,
+    http_request: FastAPIRequest,
+    *,
+    response_formatter: Callable[[ChatCompletionResponse], str] | None = None,
+    stream_formatter: Callable[[ChatCompletionChunk | dict | None], str] | None = None,
+    stream_media_type: str = "text/event-stream",
+    count_only: bool = False,
+) -> Response | dict:
     _reject_lone_surrogates(request)
+    gemini = (
+        count_only or response_formatter is not None or stream_formatter is not None
+    )
     # Log incoming request summary at debug, message content at trace
     logger.debug(
         f"Chat completion request received: model={request.model}, "
         f"messages={len(request.messages)}, stream={request.stream}, "
         f"max_tokens={request.max_tokens}, temp={request.temperature}"
     )
-    if logger.isEnabledFor(5):
+    if not gemini and logger.isEnabledFor(5):
         for i, msg in enumerate(request.messages):
             content_preview = str(msg.content)[:200] if msg.content else "(empty)"
             logger.log(
@@ -5305,6 +5425,10 @@ async def create_chat_completion(
             )
 
     if is_markitdown_model(request.model):
+        if gemini:
+            raise InvalidRequestError(
+                "This model does not support Gemini content generation.", field="model"
+            )
         return await _create_markitdown_chat_completion(request, http_request)
 
     request = await _preprocess_markitdown_files_for_llm(request)
@@ -5339,6 +5463,9 @@ async def create_chat_completion(
             settings_guided_grammar = _settings_guided_grammar(ms)
         merged_ct_kwargs, thinking_budget = _merge_chat_template_kwargs(request, ms)
 
+        has_gemini_media = gemini and _validate_gemini_chat_media(
+            request, engine, count_only=count_only
+        )
         chat_messages = _extract_chat_messages(
             request, engine, resolved_model, max_tool_result_tokens
         )
@@ -5373,7 +5500,9 @@ async def create_chat_completion(
         native_response_format = _native_response_format(
             engine, response_format, structured_outputs
         )
-        tools_for_template = _resolve_template_tools(request, engine, resolved_model)
+        tools_for_template = _resolve_template_tools(
+            request, engine, resolved_model, include_mcp=not gemini
+        )
         if native_response_format is None and (
             structured_outputs is not None or response_format
         ):
@@ -5402,6 +5531,11 @@ async def create_chat_completion(
             and compiled_grammar is None
             and _response_format_requests_grammar(response_format)
         ):
+            if gemini:
+                raise InvalidRequestError(
+                    "Constrained JSON output is unavailable for this model.",
+                    field="response_format",
+                )
             response_format_warning = _response_format_warning_header(response_format)
         if native_response_format is None:
             json_instruction = _json_instruction_for_request(
@@ -5428,6 +5562,15 @@ async def create_chat_completion(
         )
         # Validate context window before sending to model
         try:
+            if count_only and has_gemini_media:
+                token_ids = await engine.tokenize_chat(
+                    messages,
+                    tools_for_template,
+                    chat_template_kwargs=merged_ct_kwargs or None,
+                    is_partial=is_partial,
+                )
+                await lease.release()
+                return {"totalTokens": len(token_ids)}
             num_prompt_tokens, prepared_prompt = await _prepare_prompt_off_loop(
                 engine,
                 _prepare_chat_prompt_for_request,
@@ -5437,9 +5580,14 @@ async def create_chat_completion(
                 is_partial=is_partial,
             )
         except Exception as e:
+            if gemini and isinstance(e, ValueError):
+                raise InvalidRequestError(str(e), field="contents") from e
             if _is_chat_template_error(e):
                 raise HTTPException(status_code=400, detail=f"Chat template error: {e}")
             raise
+        if count_only:
+            await lease.release()
+            return {"totalTokens": num_prompt_tokens}
         validate_context_window(num_prompt_tokens, request.model)
 
         # Prepare kwargs
@@ -5573,7 +5721,21 @@ async def create_chat_completion(
             # Pre-mint the completion id so the keepalive frame (emitted before the
             # generator starts) can share it. See _chat_keepalive_chunk.
             response_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
-            keepalive = _resolve_keepalive("openai_chat")
+            if stream_formatter is None:
+                keepalive = _resolve_keepalive("openai_chat")
+            else:
+                # Google Gen AI parses SSE comments as JSON payloads.
+                keepalive = None if stream_media_type == "text/event-stream" else " "
+            stream_options = {}
+            error_chunk = None
+            if stream_formatter is not None:
+                stream_options["format_chunk"] = stream_formatter
+
+                def error_chunk(exc: Exception) -> str:
+                    return stream_formatter(
+                        _gemini_stream_error(exc)
+                    ) + stream_formatter(None)
+
             if keepalive == _KEEPALIVE_CHAT_CHUNK:
                 keepalive = _chat_keepalive_chunk(response_id, request.model)
             sse_headers = {
@@ -5596,10 +5758,12 @@ async def create_chat_completion(
                                 model_load_duration=model_load_duration,
                                 resolved_model=resolved_model,
                                 response_id=response_id,
+                                **stream_options,
                                 **chat_kwargs,
                             ),
                             http_request=http_request,
                             keepalive_chunk=keepalive,
+                            error_chunk=error_chunk,
                         ),
                         http_request,
                         engine,
@@ -5607,7 +5771,7 @@ async def create_chat_completion(
                     ),
                     lease,
                 ),
-                media_type="text/event-stream",
+                media_type=stream_media_type,
                 headers=sse_headers,
             )
 
@@ -5740,7 +5904,7 @@ async def create_chat_completion(
                 engine.tokenizer, cleaned_thinking, output.completion_tokens
             )
 
-            return ChatCompletionResponse(
+            response = ChatCompletionResponse(
                 model=request.model,
                 serving_model_id=serving_attribution,
                 choices=[
@@ -5785,7 +5949,10 @@ async def create_chat_completion(
                         cached_tokens=output.cached_tokens,
                     ),
                 ),
-            ).model_dump_json(exclude_none=True)
+            )
+            if response_formatter is not None:
+                return response_formatter(response)
+            return response.model_dump_json(exclude_none=True)
 
         json_headers = {_REQUEST_ID_HEADER: inference_request_id}
         if serving_attribution:
@@ -5793,7 +5960,11 @@ async def create_chat_completion(
         if response_format_warning:
             json_headers["Warning"] = response_format_warning
         return await _json_response_or_keepalive(
-            http_request, _build_chat_completion(), lease=lease, headers=json_headers
+            http_request,
+            _build_chat_completion(),
+            lease=lease,
+            headers=json_headers,
+            gemini=gemini,
         )
 
     except BaseException:
@@ -6969,6 +7140,29 @@ def _merge_streamed_tool_call_prefix(streamed: list, terminal: list | None) -> l
     return merged
 
 
+def _format_openai_chat_chunk(chunk: ChatCompletionChunk | dict | None) -> str:
+    if chunk is None:
+        return "data: [DONE]\n\n"
+    if isinstance(chunk, ChatCompletionChunk):
+        payload = chunk.model_dump_json(exclude_none=True)
+    else:
+        payload = json.dumps(chunk)
+    return f"data: {payload}\n\n"
+
+
+def _gemini_stream_error(exc: Exception) -> dict:
+    if isinstance(exc, PrefillMemoryExceededError):
+        return gemini_error_body(_prefill_memory_error_detail(exc), 400)
+    if isinstance(exc, RequestAbortedError):
+        return gemini_error_body(str(exc), 409)
+    if isinstance(exc, HTTPException):
+        return gemini_error_body(exc.detail, exc.status_code)
+    if isinstance(exc, (SchedulerQueueFullError, DistributedInferenceError)):
+        return gemini_error_body(str(exc), 503)
+    logger.error("Gemini streaming failed: %s", exc)
+    return gemini_error_body("Generation failed.", 500)
+
+
 async def stream_chat_completion(
     engine: BaseEngine,
     messages: list,
@@ -6976,6 +7170,10 @@ async def stream_chat_completion(
     model_load_duration: float = 0.0,
     resolved_model: Optional[str] = None,
     response_id: Optional[str] = None,
+    *,
+    format_chunk: Callable[
+        [ChatCompletionChunk | dict | None], str
+    ] = _format_openai_chat_chunk,
     **kwargs,
 ) -> AsyncIterator[str]:
     """Stream chat completion response.
@@ -7038,7 +7236,7 @@ async def stream_chat_completion(
             )
         ],
     )
-    yield f"data: {first_chunk.model_dump_json(exclude_none=True)}\n\n"
+    yield format_chunk(first_chunk)
 
     # Stream content token-by-token. When tools are present, a
     # ToolCallStreamFilter suppresses known tool-call control markup so
@@ -7097,7 +7295,7 @@ async def stream_chat_completion(
                     ],
                 ).model_dump(exclude_none=True)
                 progress_chunk["prompt_progress"] = asdict(output)
-                yield f"data: {json.dumps(progress_chunk)}\n\n"
+                yield format_chunk(progress_chunk)
                 continue
             if first_token_time is None:
                 produced_at = getattr(output, "first_token_at", None)
@@ -7147,9 +7345,7 @@ async def stream_chat_completion(
                     if thinking_delta:
                         accumulated_reasoning += thinking_delta
                         chunk.choices[0].logprobs = take_logprobs()
-                        event = (
-                            f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
-                        )
+                        event = format_chunk(chunk)
                         mark_visible_delta()
                         yield event
 
@@ -7201,10 +7397,7 @@ async def stream_chat_completion(
                                     )
                                 ],
                             )
-                            event = (
-                                f"data: {chunk.model_dump_json(exclude_none=True)}"
-                                "\n\n"
-                            )
+                            event = format_chunk(chunk)
                             mark_visible_delta()
                             yield event
                             continue
@@ -7257,16 +7450,17 @@ async def stream_chat_completion(
                                     )
                                 ],
                             )
-                            event = (
-                                f"data: {tc_chunk.model_dump_json(exclude_none=True)}"
-                                "\n\n"
-                            )
+                            event = format_chunk(tc_chunk)
                             mark_visible_delta()
                             yield event
     except Exception as e:
-        error_data = _streaming_error_payload(e, "chat streaming")
-        yield f"data: {json.dumps(error_data)}\n\n"
-        yield "data: [DONE]\n\n"
+        error_data = (
+            _streaming_error_payload(e, "chat streaming")
+            if format_chunk is _format_openai_chat_chunk
+            else _gemini_stream_error(e)
+        )
+        yield format_chunk(error_data)
+        yield format_chunk(None)
         return
 
     finally:
@@ -7296,7 +7490,7 @@ async def stream_chat_completion(
                         )
                     ],
                 )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = format_chunk(chunk)
                 mark_visible_delta()
                 yield event
         if thinking_filter:
@@ -7315,7 +7509,7 @@ async def stream_chat_completion(
                         )
                     ],
                 )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = format_chunk(chunk)
                 mark_visible_delta()
                 yield event
         if content_delta:
@@ -7332,7 +7526,7 @@ async def stream_chat_completion(
                         )
                     ],
                 )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = format_chunk(chunk)
                 mark_visible_delta()
                 yield event
 
@@ -7349,7 +7543,7 @@ async def stream_chat_completion(
                         )
                     ],
                 )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = format_chunk(chunk)
                 mark_visible_delta()
                 yield event
 
@@ -7409,7 +7603,7 @@ async def stream_chat_completion(
                         )
                     ],
                 )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = format_chunk(chunk)
                 mark_visible_delta()
                 yield event
             if cleaned_text:
@@ -7423,7 +7617,7 @@ async def stream_chat_completion(
                         )
                     ],
                 )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = format_chunk(chunk)
                 mark_visible_delta()
                 yield event
 
@@ -7454,7 +7648,7 @@ async def stream_chat_completion(
                     )
                 ],
             )
-            event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+            event = format_chunk(chunk)
             mark_visible_delta()
             yield event
         if recovered_content:
@@ -7468,7 +7662,7 @@ async def stream_chat_completion(
                     )
                 ],
             )
-            event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+            event = format_chunk(chunk)
             mark_visible_delta()
             yield event
 
@@ -7540,13 +7734,17 @@ async def stream_chat_completion(
                     )
                 ],
             )
-            event = f"data: {tc_chunk.model_dump_json(exclude_none=True)}\n\n"
+            event = format_chunk(tc_chunk)
             mark_visible_delta()
             yield event
 
     if tool_failure:
-        yield f"data: {json.dumps(tool_failure)}\n\n"
-        yield "data: [DONE]\n\n"
+        yield format_chunk(
+            tool_failure
+            if format_chunk is _format_openai_chat_chunk
+            else _gemini_stream_error(_ToolCallGenerationError(tool_failure["error"]))
+        )
+        yield format_chunk(None)
         return
 
     # Final chunk with finish_reason
@@ -7566,7 +7764,7 @@ async def stream_chat_completion(
             )
         ],
     )
-    yield f"data: {final_chunk.model_dump_json(exclude_none=True)}\n\n"
+    yield format_chunk(final_chunk)
 
     # Record metrics and emit usage chunk
     if last_output and last_output.finished:
@@ -7681,9 +7879,9 @@ async def stream_chat_completion(
                     ),
                 ),
             )
-            yield f"data: {usage_chunk.model_dump_json(exclude_none=True)}\n\n"
+            yield format_chunk(usage_chunk)
 
-    yield "data: [DONE]\n\n"
+    yield format_chunk(None)
 
 
 # =============================================================================
@@ -10524,6 +10722,7 @@ model and sampling defaults are managed via the admin page.
     # Start server
     import uvicorn
 
+    configure_access_logging()
     uvicorn.run(
         app,
         host=settings.server.host,

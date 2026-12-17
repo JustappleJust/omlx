@@ -240,3 +240,43 @@ def test_retrieve_returns_one_visible_model(tmp_path):
     assert response.status_code == 200
     assert response.json()["id"] == "org/a"
     assert missing.status_code == 404
+
+
+def test_gemini_models_are_visible_resources_with_stateless_pagination(tmp_path):
+    state = _state(
+        [
+            _model("local/chat", model_type="llm"),
+            _model("emb", model_type="embedding"),
+            _model("hidden", model_type="llm"),
+        ],
+        tmp_path,
+    )
+    state.settings_manager.set_settings("hidden", ModelSettings(is_hidden=True))
+    state.settings_manager.set_settings(
+        "emb", ModelSettings(model_alias="public-embed")
+    )
+    with (
+        patch("omlx.server._server_state", state),
+        patch("omlx.server.get_max_context_window", return_value=None),
+    ):
+        client = TestClient(app)
+        first = client.get("/v1beta/models", params={"pageSize": 1}).json()
+        assert [item["name"] for item in first["models"]] == ["models/local/chat"]
+        assert client.get("/v1beta/models/local/chat").json() == first["models"][0]
+        second = client.get(
+            "/v1beta/models",
+            params={"pageSize": 1, "pageToken": first["nextPageToken"]},
+        ).json()
+        assert "nextPageToken" not in second
+        assert [item["name"] for item in second["models"]] == ["models/public-embed"]
+        assert second["models"][0]["supportedGenerationMethods"] == [
+            "embedContent",
+            "batchEmbedContents",
+        ]
+        assert (
+            client.get("/v1beta/models/hidden").json()["error"]["status"] == "NOT_FOUND"
+        )
+        assert (
+            client.get("/v1beta/models", params={"pageToken": "malformed"}).status_code
+            == 400
+        )

@@ -5,6 +5,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import threading
 import time
 from types import SimpleNamespace
@@ -1769,9 +1770,11 @@ class TestRequestBodySizeLimit:
     @pytest.fixture
     def client(self):
         small = FastAPI()
+        small.add_middleware(srv.DebugRequestLoggingMiddleware)
         small.add_middleware(RequestBodySizeLimitMiddleware, max_bytes=1024)
 
         @small.post("/echo")
+        @small.post("/v1beta/echo")
         async def echo(payload: dict):
             return {"keys": len(payload)}
 
@@ -1784,6 +1787,28 @@ class TestRequestBodySizeLimit:
         assert response.status_code == 413
         assert response.json()["type"] == "error"
         assert response.json()["error"]["type"] == "request_too_large"
+
+    @pytest.mark.parametrize(
+        "chunked, trace", [(False, False), (True, False), (True, True)]
+    )
+    def test_gemini_oversized_body_returns_gemini_error(
+        self, client, caplog, chunked, trace
+    ):
+        content = [b'{"a":1}', b" " * 1024]
+        with caplog.at_level(5 if trace else logging.INFO, logger=srv.__name__):
+            response = client.post(
+                "/v1beta/echo",
+                content=iter(content) if chunked else b"".join(content),
+                headers={"content-type": "application/json"},
+            )
+        assert response.status_code == 413
+        assert response.json() == {
+            "error": {
+                "code": 413,
+                "message": "Request body exceeds the maximum allowed size of 1024 bytes.",
+                "status": "RESOURCE_EXHAUSTED",
+            }
+        }
 
     def test_content_length_under_limit_reaches_handler(self, client):
         response = client.post("/echo", json={"a": 1})
@@ -2016,6 +2041,215 @@ def test_specprefill_values_follow_the_requested_model(
             sent["specprefill_keep_pct"],
             sent["specprefill_threshold"],
         ) == expected
+
+
+@pytest.fixture
+def gemini_chat_client(monkeypatch, prepared_chat_engine):
+    engine = prepared_chat_engine
+    engine.preflight_chat = AsyncMock()
+    output = GenerationOutput(
+        text="Done.",
+        new_text="Done.",
+        prompt_tokens=3,
+        completion_tokens=1,
+        finished=True,
+        finish_reason="stop",
+    )
+    engine.chat = AsyncMock(return_value=output)
+
+    async def stream_chat(**kwargs):
+        yield output
+
+    engine.stream_chat = stream_chat
+    state = ServerState(api_key="gemini-test-key")
+    state.engine_pool = _mock_pool()
+    state.engine_pool.get_entry.return_value = None
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    return TestClient(srv.app, headers={"x-goog-api-key": "gemini-test-key"}), engine
+
+
+def test_gemini_auth_accepts_query_and_header_only_on_gemini_routes(gemini_chat_client):
+    _, _engine = gemini_chat_client
+    client = TestClient(srv.app)
+    anonymous = client.get("/v1beta/models")
+    assert anonymous.status_code == 401
+    assert anonymous.json()["error"]["status"] == "UNAUTHENTICATED"
+    assert (
+        client.get("/v1beta/models", params={"key": "gemini-test-key"}).status_code
+        == 200
+    )
+    key_header = {"x-goog-api-key": "gemini-test-key"}
+    assert client.get("/v1beta/models", headers=key_header).status_code == 200
+    assert client.get("/v1/models", headers=key_header).status_code == 401
+
+
+def test_gemini_generate_and_count_share_the_prepared_prompt(gemini_chat_client):
+    client, engine = gemini_chat_client
+    body = {
+        "contents": [{"role": "user", "parts": [{"text": "Hi"}]}],
+        "systemInstruction": {"parts": [{"text": "Respond briefly."}]},
+        "generationConfig": {"maxOutputTokens": 8, "temperature": 0},
+    }
+    root = "/v1beta/models/local/chat:fast"
+    count = client.post(root + ":countTokens", json={"generateContentRequest": body})
+    assert count.json() == {"totalTokens": 3}
+    assert engine.chat.call_count == engine.preflight_chat.call_count == 0
+    response = client.post(root + ":generateContent", json=body)
+    assert response.status_code == 200, response.text
+    candidate = response.json()["candidates"][0]
+    assert candidate["content"] == {"role": "model", "parts": [{"text": "Done."}]}
+    assert candidate["finishReason"] == "STOP"
+    assert (
+        response.json()["usageMetadata"]["promptTokenCount"]
+        == count.json()["totalTokens"]
+    )
+    assert engine.chat.call_args.kwargs["_prepared_prompt"] == (
+        "canonical prompt",
+        [11, 12, 13],
+    )
+    assert engine.chat.call_args.kwargs["max_tokens"] == 8
+    assert engine._apply_chat_template.call_count == 2
+
+
+@pytest.mark.parametrize("sse", [False, True])
+def test_gemini_generate_stream_has_native_frames(gemini_chat_client, sse):
+    client, _ = gemini_chat_client
+    response = client.post(
+        "/v1beta/models/local/chat:streamGenerateContent",
+        params={"alt": "sse"} if sse else {},
+        json={"contents": [{"parts": [{"text": "Hi"}]}]},
+    )
+    assert response.status_code == 200, response.text
+    if sse:
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert all(
+            line.startswith("data: ") for line in response.text.splitlines() if line
+        )
+        events = [
+            json.loads(line[6:])
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+    else:
+        assert response.headers["content-type"].startswith("application/json")
+        events = response.json()
+    candidates = [
+        candidate for event in events for candidate in event.get("candidates", [])
+    ]
+    parts = [
+        part
+        for candidate in candidates
+        for part in candidate.get("content", {}).get("parts", [])
+    ]
+    assert parts == [{"text": "Done."}]
+    assert candidates[-1]["finishReason"] == "STOP"
+    assert events[-1]["usageMetadata"]["totalTokenCount"] == 4
+    assert len({event["responseId"] for event in events}) == 1
+
+
+def test_gemini_stream_preserves_repeated_calls_and_length_stop(gemini_chat_client):
+    client, engine = gemini_chat_client
+
+    async def stream_chat(**kwargs):
+        yield GenerationOutput(
+            text="",
+            finished=True,
+            finish_reason="length",
+            completion_tokens=8,
+            tool_calls=[
+                {"id": call_id, "name": "lookup", "arguments": '{"place":"Taipei"}'}
+                for call_id in ("call_1", "call_2")
+            ],
+        )
+
+    engine.stream_chat = stream_chat
+    result = client.post(
+        "/v1beta/models/local/chat:streamGenerateContent",
+        json={
+            "contents": [{"parts": [{"text": "Look it up twice."}]}],
+            "tools": [{"functionDeclarations": [{"name": "lookup"}]}],
+        },
+    )
+    assert result.status_code == 200, result.text
+    candidates = [
+        candidate
+        for chunk in result.json()
+        for candidate in chunk.get("candidates", [])
+    ]
+    calls = [
+        part["functionCall"]
+        for candidate in candidates
+        for part in candidate.get("content", {}).get("parts", [])
+    ]
+    assert calls == [
+        {"id": call_id, "name": "lookup", "args": {"place": "Taipei"}}
+        for call_id in ("call_1", "call_2")
+    ]
+    assert candidates[-1]["finishReason"] == "MAX_TOKENS"
+
+
+def test_gemini_interaction_never_persists(gemini_chat_client):
+    client, _ = gemini_chat_client
+    body = {"model": "local/chat", "input": "Hi"}
+    response = client.post("/v1beta/interactions", json=body)
+    assert response.status_code == 200, response.text
+    interaction = response.json()
+    assert interaction["status"] == "completed"
+    assert interaction["steps"] == [
+        {"type": "model_output", "content": [{"type": "text", "text": "Done."}]}
+    ]
+    assert client.get(f"/v1beta/interactions/{interaction['id']}").status_code == 404
+    for field in ({"store": True}, {"previous_interaction_id": interaction["id"]}):
+        invalid = client.post("/v1beta/interactions", json={**body, **field})
+        assert invalid.status_code == 400
+        assert invalid.json()["error"]["status"] == "INVALID_ARGUMENT"
+    stream = client.post("/v1beta/interactions", json={**body, "stream": True})
+    assert stream.status_code == 200, stream.text
+    events = [
+        json.loads(line[6:])
+        for line in stream.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert [event["event_type"] for event in events] == [
+        "interaction.created",
+        "step.start",
+        "step.delta",
+        "step.stop",
+        "interaction.completed",
+    ]
+    assert events[-1]["interaction"]["status"] == "completed"
+
+
+def test_gemini_media_is_not_silently_dropped_by_text_models(gemini_chat_client):
+    client, engine = gemini_chat_client
+    result = client.post(
+        "/v1beta/models/local/chat:generateContent",
+        json={
+            "contents": [
+                {
+                    "parts": [
+                        {
+                            "inlineData": {
+                                "mimeType": "image/png",
+                                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jPZ0AAAAASUVORK5CYII=",
+                            }
+                        }
+                    ]
+                }
+            ]
+        },
+    )
+    assert result.status_code == 400
+    assert result.json()["error"]["status"] == "INVALID_ARGUMENT"
+    assert (
+        "does not support the supplied inline media"
+        in result.json()["error"]["message"]
+    )
+    engine.chat.assert_not_called()
 
 
 @pytest.mark.parametrize("subclass", [False, True])

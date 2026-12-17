@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import logging
 
+from starlette.exceptions import HTTPException
 from starlette.requests import Headers
 from starlette.responses import JSONResponse
 
 from ..settings import get_settings
+from .gemini_errors import gemini_error_body, is_gemini_path
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,10 @@ def _resolve_limit() -> int:
         return DEFAULT_MAX_REQUEST_BODY_BYTES
 
 
+class _GeminiBodyTooLarge(HTTPException):
+    pass
+
+
 class RequestBodySizeLimitMiddleware:
     """ASGI middleware enforcing ``server.max_request_body_size``."""
 
@@ -56,6 +62,20 @@ class RequestBodySizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
+        gemini = is_gemini_path(scope["path"])
+        detail = f"Request body exceeds the maximum allowed size of {limit} bytes."
+
+        async def reject_body():
+            content = (
+                gemini_error_body(detail, 413)
+                if gemini
+                else {
+                    "type": "error",
+                    "error": {"message": detail, "type": "request_too_large"},
+                }
+            )
+            await JSONResponse(status_code=413, content=content)(scope, receive, send)
+
         headers = Headers(scope=scope)
         content_length = headers.get("content-length")
         if content_length and content_length.isdigit() and int(content_length) > limit:
@@ -66,24 +86,13 @@ class RequestBodySizeLimitMiddleware:
                 content_length,
                 limit,
             )
-            response = JSONResponse(
-                status_code=413,
-                content={
-                    "type": "error",
-                    "error": {
-                        "message": (
-                            "Request body exceeds the maximum allowed size "
-                            f"of {limit} bytes."
-                        ),
-                        "type": "request_too_large",
-                    }
-                },
-            )
-            await response(scope, receive, send)
+            await reject_body()
             return
 
         total = 0
         overflowed = False
+        response_started = False
+        rejection_sent = False
 
         async def counting_receive():
             nonlocal total, overflowed
@@ -101,7 +110,29 @@ class RequestBodySizeLimitMiddleware:
                         scope.get("path"),
                         limit,
                     )
+                    if gemini and not response_started:
+                        raise _GeminiBodyTooLarge(status_code=413, detail=detail)
                     return {"type": "http.disconnect"}
             return message
 
-        await self.app(scope, counting_receive, send)
+        if not gemini:
+            await self.app(scope, counting_receive, send)
+            return
+
+        async def limited_send(message):
+            nonlocal response_started, rejection_sent
+            if rejection_sent:
+                return
+            if message["type"] == "http.response.start":
+                response_started = True
+                if overflowed:
+                    rejection_sent = True
+                    await reject_body()
+                    return
+            await send(message)
+
+        try:
+            await self.app(scope, counting_receive, limited_send)
+        except _GeminiBodyTooLarge:
+            if not response_started:
+                await reject_body()
