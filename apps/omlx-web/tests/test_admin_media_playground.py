@@ -31,6 +31,14 @@ def _used_keys() -> set[str]:
 def test_every_used_key_exists_in_every_locale():
     keys = _used_keys() | {"navbar.tab.media", "chat.media_playground"}
     keys |= {f"media.music.stage.{s}" for s in _MUSIC_STAGES}
+    model_settings = (WEB / "templates/dashboard/_modal_model_settings.html").read_text(
+        encoding="utf-8"
+    )
+    keys.update(
+        key for key in _KEY_RE.findall(model_settings)
+        if key.startswith(("modal.model_settings.image_", "modal.model_settings.music_"))
+        or key in {"modal.model_settings.model_type_image", "modal.model_settings.model_type_audio_music"}
+    )
     assert len(keys) > 100
     for path in sorted(I18N.glob("*.json")):
         locale = json.loads(path.read_text(encoding="utf-8"))
