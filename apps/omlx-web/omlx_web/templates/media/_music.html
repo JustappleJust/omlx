@@ -5,13 +5,16 @@
                 <label class="block text-xs font-medium text-neutral-500">{{ t('images.model') }}</label>
                 <div x-show="modelsLoading" class="text-sm text-neutral-400">{{ t('images.loading_models') }}</div>
                 <div x-show="!modelsLoading && !models.length" class="text-sm text-neutral-500">{{ t('media.music.no_models') }}</div>
-                <select x-show="models.length" x-model="modelId"
+                <select x-show="models.length" x-model="modelId" @change="cot = ''" :disabled="running"
                         class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm text-neutral-900">
                     <template x-for="m in models" :key="m.id">
                         <option :value="m.id" x-text="m.id"></option>
                     </template>
                 </select>
-                <p class="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">{{ t('media.music.license') }}</p>
+                <p x-show="musicModel?.adapter === 'yue2'" class="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">{{ t('media.music.license') }}</p>
+                <p x-show="models.some(model => model.music?.adapter === 'ace_music')" class="text-xs text-neutral-600">
+                    <a href="https://acemusic.ai" class="underline">ACE Music</a>
+                </p>
             </div>
 
             <div class="rounded-2xl border border-neutral-200 p-4 space-y-3">
@@ -25,11 +28,16 @@
                 <div>
                     <span class="block text-xs font-medium text-neutral-500 mb-1">{{ t('media.music.cot') }}</span>
                     <div class="segmented segmented--sm w-full">
-                        <button type="button" class="segmented__item flex-1" :class="cot === 'full' && 'segmented__item--active'" @click="cot = 'full'">{{ t('media.music.cot.full') }}</button>
-                        <button type="button" class="segmented__item flex-1" :class="cot === 'melody' && 'segmented__item--active'" @click="cot = 'melody'">{{ t('media.music.cot.melody') }}</button>
-                        <button type="button" class="segmented__item flex-1" :class="cot === 'off' && 'segmented__item--active'" @click="cot = 'off'">{{ t('media.music.cot.off') }}</button>
+                        <button type="button" x-show="cotChoices.includes('full')" class="segmented__item flex-1" :class="selectedCot === 'full' && 'segmented__item--active'" :aria-pressed="selectedCot === 'full'" @click="cot = 'full'">
+                            <span x-show="!isAce">{{ t('media.music.cot.full') }}</span><span x-show="isAce">{{ t('media.music.ace.cot.full') }}</span>
+                        </button>
+                        <button type="button" x-show="cotChoices.includes('melody')" class="segmented__item flex-1" :class="selectedCot === 'melody' && 'segmented__item--active'" :aria-pressed="selectedCot === 'melody'" @click="cot = 'melody'">
+                            <span x-show="!isAce">{{ t('media.music.cot.melody') }}</span><span x-show="isAce">{{ t('media.music.ace.cot.melody') }}</span>
+                        </button>
+                        <button type="button" x-show="cotChoices.includes('off')" class="segmented__item flex-1" :class="selectedCot === 'off' && 'segmented__item--active'" :aria-pressed="selectedCot === 'off'" @click="cot = 'off'">{{ t('media.music.cot.off') }}</button>
                     </div>
-                    <p class="text-xs text-neutral-400 mt-1">{{ t('media.music.cot_hint') }}</p>
+                    <p x-show="!isAce" class="text-xs text-neutral-400 mt-1">{{ t('media.music.cot_hint') }}</p>
+                    <p x-show="isAce" class="text-xs text-neutral-400 mt-1">{{ t('media.music.ace.cot_hint') }}</p>
                 </div>
             </div>
 
@@ -43,17 +51,17 @@
                     <div class="grid grid-cols-3 gap-3">
                         <label class="block">
                             <span class="block text-xs text-neutral-500 mb-1">{{ t('media.music.max_seconds') }}</span>
-                            <input type="number" min="1" max="360" x-model="maxSeconds" placeholder="{{ t('media.music.auto') }}"
+                            <input type="number" min="1" :max="musicModel?.duration_range[1] || 360" x-model="maxSeconds" :placeholder="musicModel?.defaults.max_seconds || window.t('media.music.auto')"
                                    class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm">
                         </label>
                         <label class="block">
                             <span class="block text-xs text-neutral-500 mb-1">{{ t('media.music.ode_steps') }}</span>
-                            <input type="number" min="1" max="128" x-model="odeSteps" placeholder="32"
+                            <input type="number" min="1" max="128" x-model="odeSteps" :placeholder="musicModel?.defaults.ode_steps || 32"
                                    class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm">
                         </label>
                         <label class="block">
                             <span class="block text-xs text-neutral-500 mb-1">{{ t('media.music.cfg') }}</span>
-                            <input type="number" min="0" max="20" step="0.01" x-model="cfgScale" placeholder="{{ t('media.music.auto') }}"
+                            <input type="number" min="0" max="20" step="0.01" x-model="cfgScale" :placeholder="musicModel?.defaults.cfg_scale ?? window.t('media.music.auto')"
                                    class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm">
                         </label>
                     </div>
@@ -68,7 +76,7 @@
                             </button>
                         </div>
                     </div>
-                    <div x-show="cot !== 'off'">
+                    <div x-show="selectedCot !== 'off'">
                         <div class="flex items-center justify-between mb-1">
                             <span class="text-xs text-neutral-500">{{ t('media.music.score') }}</span>
                             <button type="button" x-show="score" @click="score = ''" class="text-xs text-neutral-500 hover:text-neutral-900">{{ t('media.music.score_clear') }}</button>
@@ -84,7 +92,7 @@
                 <button x-show="!running" type="button" @click="submit()" :disabled="!canSubmit"
                         class="w-full px-4 py-3 rounded-full bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 flex items-center justify-center gap-2">
                     <i data-lucide="music" class="w-4 h-4"></i>
-                    <span x-text="score && cot !== 'off' ? window.t('media.music.run_score') : window.t('media.music.run')"></span>
+                    <span x-text="score && selectedCot !== 'off' ? window.t('media.music.run_score') : window.t('media.music.run')"></span>
                 </button>
                 <button x-show="running" x-cloak type="button" @click="cancel()"
                         class="w-full px-4 py-3 rounded-full border border-neutral-300 bg-white text-sm font-medium text-neutral-800 hover:bg-neutral-50 flex items-center justify-center gap-2">
@@ -117,8 +125,8 @@
                             <span x-text="current.seconds.toFixed(1) + ' s ' + window.t('media.music.audio')"></span>
                             <span x-text="current.elapsed.toFixed(1) + ' s ' + window.t('media.music.took')"></span>
                             <div class="ml-auto flex items-center gap-1">
-                                <button type="button" @click="useScore(current)" :title="window.t('media.music.use_score')" class="p-2 rounded-lg hover:bg-neutral-100 text-neutral-600"><i data-lucide="rotate-ccw" class="w-4 h-4"></i></button>
-                                <button type="button" @click="downloadScore(current)" :title="window.t('media.music.download_score')" class="p-2 rounded-lg hover:bg-neutral-100 text-neutral-600"><i data-lucide="file-music" class="w-4 h-4"></i></button>
+                                <button type="button" x-show="current.score" @click="useScore(current)" :title="window.t('media.music.use_score')" class="p-2 rounded-lg hover:bg-neutral-100 text-neutral-600"><i data-lucide="rotate-ccw" class="w-4 h-4"></i></button>
+                                <button type="button" x-show="current.score" @click="downloadScore(current)" :title="window.t('media.music.download_score')" class="p-2 rounded-lg hover:bg-neutral-100 text-neutral-600"><i data-lucide="file-music" class="w-4 h-4"></i></button>
                                 <button type="button" @click="downloadResult(current)" :title="window.t('images.action.download')" class="p-2 rounded-lg hover:bg-neutral-100 text-neutral-600"><i data-lucide="download" class="w-4 h-4"></i></button>
                             </div>
                         </div>

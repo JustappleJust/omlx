@@ -27,6 +27,7 @@ from typing import Literal
 from transformers.utils.chat_template_utils import render_jinja_template
 
 from . import gguf
+from .music_gen.registry import find_adapter as find_music_adapter
 from .music_gen.registry import is_music_component_dir, is_music_model_dir
 from .model_settings import QWEN4_EXP_MODEL_TYPES
 from .patches.inkling2 import INKLING2_MODEL_TYPES
@@ -54,13 +55,12 @@ def _is_image_model_dir(path: Path) -> bool:
 
 def estimate_music_model_size(model_path: Path, quantize: str | None = None) -> int:
     """Resident weights (after load-time quantization) + the longest song's peak."""
-    from .music_gen import DEFAULT_MUSIC_QUANTIZE
-    from .music_gen.registry import find_adapter
-
-    adapter = find_adapter(model_path)
+    adapter = find_music_adapter(model_path)
     if adapter is None:
         raise ValueError(f"Not a music model: {model_path}")
-    weights = adapter.estimate_weight_bytes(model_path, quantize or DEFAULT_MUSIC_QUANTIZE)
+    weights = adapter.estimate_weight_bytes(
+        model_path, adapter.resolve_quantize(quantize)
+    )
     if weights <= 0:
         raise ValueError(f"No model weights found in {model_path}")
     return weights + adapter.estimate_run_bytes(model_path)
@@ -1773,6 +1773,9 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
         except (OSError, ValueError, TypeError, KeyError) as error:
             logger.debug("Invalid K2 cache checkpoint %s: %s", source_repo_id, error)
             return False
+    if is_music_model_dir(model_dir):
+        # Music adapters validate their own layouts, including nested weights.
+        return True
     if not list(model_dir.glob("model*.safetensors")):
         logger.debug(f"Skipping HF cache model without model*.safetensors: {source_repo_id}")
         return False
@@ -1883,8 +1886,6 @@ def _register_model(
                 )
                 return
         if model_type == "audio_music":
-            from .music_gen.registry import find_adapter as find_music_adapter
-
             reason = find_music_adapter(model_dir).incomplete_reason(model_dir)
             if reason:
                 logger.warning(f"Skipping incomplete music model '{model_id}': {reason}")

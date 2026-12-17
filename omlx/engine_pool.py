@@ -78,6 +78,7 @@ from .lora_adapters import adapter_info
 from .model_discovery import (
     VLM_NATIVE_TEXT_MODEL_TYPES,
     detect_model_type,
+    estimate_music_model_size,
     format_size,
     is_realtime_stt_model,
 )
@@ -93,6 +94,8 @@ from .model_settings import (
     specprefill_draft,
     validate_ane_prefill,
 )
+from .music_gen import DEFAULT_MUSIC_QUANTIZE
+from .music_gen.registry import find_adapter as find_music_adapter
 from .oqh.format import is_oqh_checkpoint
 from .patches.ernie5_5.loading import draft_head_bytes as ernie5_5_draft_head_bytes
 from .patches.inkling2 import INKLING2_MODEL_TYPES
@@ -1360,7 +1363,10 @@ class EnginePool:
             add("image_quantize", data.get("image_quantize"))
             add("image_a8", data.get("image_a8") is not False)
         if entry is not None and entry.engine_type == "audio_music":
-            add("music_quantize", data.get("music_quantize"))
+            add(
+                "music_quantize",
+                self._music_quantize_setting(entry, data.get("music_quantize")),
+            )
 
         # Load-time model variants. Dependent fields only matter when their
         # feature is active; stale draft paths or tuning defaults must not
@@ -1760,20 +1766,22 @@ class EnginePool:
     }
 
     @staticmethod
-    def _music_quantize_setting(settings: object | None) -> str:
-        """Resolve the per-model music quantization ("bf16", "ar8" or "int8")."""
-        from .music_gen import DEFAULT_MUSIC_QUANTIZE
+    def _music_quantize_setting(entry: EngineEntry, quantize: str | None) -> str:
+        adapter = find_music_adapter(entry.model_path)
+        if adapter is None:
+            return quantize or DEFAULT_MUSIC_QUANTIZE
+        return adapter.resolve_quantize(quantize)
 
-        return (settings.music_quantize if settings else None) or DEFAULT_MUSIC_QUANTIZE
-
-    def refresh_music_estimate(self, entry: EngineEntry, settings: object | None) -> None:
+    def refresh_music_estimate(
+        self, entry: EngineEntry, settings: ModelSettings | None
+    ) -> None:
         """Re-estimate a music model's footprint for its quantization setting."""
-        from .model_discovery import estimate_music_model_size
-
-        entry.estimated_size = estimate_music_model_size(
-            Path(entry.model_path), self._music_quantize_setting(settings)
+        size = estimate_music_model_size(
+            Path(entry.model_path), settings.music_quantize if settings else None
         )
-        entry.actual_size = None
+        if size != entry.estimated_size:
+            entry.estimated_size = size
+            entry.actual_size = None
 
     @staticmethod
     def _image_quantize_setting(settings: object | None) -> int | None:
@@ -4676,7 +4684,10 @@ class EnginePool:
                 elif entry.engine_type == "audio_music":
                     engine = MusicGenEngine(
                         model_name=entry.model_path,
-                        quantize=self._music_quantize_setting(model_settings),
+                        quantize=self._music_quantize_setting(
+                            entry,
+                            model_settings.music_quantize if model_settings else None,
+                        ),
                     )
                 elif entry.engine_type == "audio_sts":
                     engine = STSEngine(

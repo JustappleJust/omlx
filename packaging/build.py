@@ -753,6 +753,15 @@ def build_venvstacks():
     # loading, not inference. Saves ~780 MB in the app bundle.
     _strip_unused_packages(EXPORT_DIR)
 
+    ace_backend = (
+        EXPORT_DIR / "framework-mlx-base/lib/python3.11/site-packages"
+        / "mlx_audio/music/models/ace_music/ace_music.py"
+    )
+    if not ace_backend.is_file():
+        raise RuntimeError(
+            f"Bundled mlx-audio is missing its ACE Music backend: {ace_backend}"
+        )
+
     return EXPORT_DIR
 
 

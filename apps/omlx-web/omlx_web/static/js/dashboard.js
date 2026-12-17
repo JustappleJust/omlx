@@ -3883,7 +3883,7 @@
                         image_step_cache: ms.image_step_cache === 'on',
                     });
                 }
-                if (this.selectedModel?.model_type === 'audio_music') {
+                if (this.selectedModel?.model_type === 'audio_music' && !this.selectedModel.music_fixed_quantize) {
                     payload.music_quantize = ms.music_quantize || null;
                 }
                 return payload;

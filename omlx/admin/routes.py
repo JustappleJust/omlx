@@ -108,6 +108,7 @@ from ..model_settings import (
     oq_a8_model_supported,
     validate_kv_compression_settings,
 )
+from ..music_gen.registry import find_adapter as find_music_adapter
 from ..oqh import remote_search
 from ..oqh.format import is_oqh_checkpoint
 from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
@@ -2862,6 +2863,10 @@ async def list_models(is_admin: bool = Depends(require_admin)):
         }
 
         model_data.update(_model_options(model_data, settings))
+        if model_data["engine_type"] == "audio_music":
+            music_adapter = find_music_adapter(model_data["model_path"])
+            if music_adapter is not None:
+                model_data["music_fixed_quantize"] = music_adapter.fixed_quantize
 
         # Add settings if available
         if settings:

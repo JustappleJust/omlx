@@ -5,9 +5,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+from . import DEFAULT_MUSIC_QUANTIZE
 
 # progress(stage, done, total)
 ProgressFn = Callable[[str, int, int], None]
@@ -48,11 +50,34 @@ class MusicDefaults:
     max_seconds: float
     sample_rate: int
     license_note: str
+    cfg_scale: float | None = None
 
 
 class MusicModelAdapter(ABC):
     name: str
     defaults: MusicDefaults
+    cot_choices: tuple[str, ...] = ("full", "melody", "off")
+    duration_range: tuple[float, float] = (0, 360)
+    fixed_quantize: str | None = None
+
+    def resolve_quantize(self, quantize: str | None) -> str:
+        """Return the effective quantization for this adapter."""
+        return self.fixed_quantize or quantize or DEFAULT_MUSIC_QUANTIZE
+
+    def describe(self) -> dict:
+        """Return model metadata without loading weights."""
+        return {
+            "adapter": self.name,
+            "defaults": asdict(self.defaults),
+            "cot_choices": self.cot_choices,
+            "duration_range": self.duration_range,
+            "fixed_quantize": self.fixed_quantize,
+        }
+
+    def validate_params(self, params: MusicGenParams) -> None:
+        """Check model-specific limits before weights are loaded."""
+        if params.cot not in self.cot_choices:
+            raise ValueError(f"{self.name} supports cot: {', '.join(self.cot_choices)}")
 
     @abstractmethod
     def matches(self, model_dir: Path) -> bool: ...

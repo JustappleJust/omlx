@@ -101,13 +101,26 @@
             voices: [],
             speed: 1.0,
             instructions: '',
+            voiceRequest: 0,
+            voiceModelId: '',
+            voiceCapabilities: {},
+            referenceMode: false,
+            referenceFile: null,
+            referenceUrl: '',
+            referenceText: '',
+            referenceError: '',
 
             init() {
                 this.initKey();
-                Object.assign(this, loadJson(SPEECH_FORM_KEY) || {});
+                const saved = loadJson(SPEECH_FORM_KEY) || {};
+                const fields = ['modelId', 'text', 'voice', 'speed', 'instructions'];
+                for (const field of fields) this[field] = saved[field] ?? this[field];
                 this.$watch('modelId', () => { this.loadVoices(); this.persist(); });
-                ['text', 'voice', 'speed', 'instructions'].forEach((k) => this.$watch(k, () => this.persist()));
+                fields.slice(1).forEach((k) => this.$watch(k, () => this.persist()));
                 if (this.apiKey) this.loadModels();
+            },
+            destroy() {
+                this.clearReferenceFile();
             },
             persist() {
                 saveJson(SPEECH_FORM_KEY, {
@@ -116,43 +129,110 @@
                 });
             },
             async loadModels() {
+                const previousModel = this.modelId;
                 await this.fetchModels('audio_tts');
-                await this.loadVoices();
+                if (this.modelId === previousModel) await this.loadVoices();
             },
             async loadVoices() {
+                const model = this.modelId;
+                const request = ++this.voiceRequest;
+                this.voiceModelId = '';
+                this.voiceCapabilities = {};
                 this.voices = [];
-                if (!this.modelId) return;
-                const resp = await fetch(`/v1/audio/voices?model=${encodeURIComponent(this.modelId)}`,
-                    { headers: this.headers() });
-                if (!resp.ok) return;
-                this.voices = (await resp.json()).voices || [];
-                if (this.voice && !this.voices.includes(this.voice)) this.voice = '';
+                this.setReferenceMode(false);
+                if (!model) return;
+                let data = {};
+                try {
+                    const resp = await fetch(`/v1/audio/voices?model=${encodeURIComponent(model)}`,
+                        { headers: this.headers() });
+                    if (resp.ok) data = await resp.json();
+                } catch (e) {
+                    if (model === this.modelId && request === this.voiceRequest) this.error = e.message;
+                }
+                if (model !== this.modelId || request !== this.voiceRequest) return;
+                this.voices = data.voices || [];
+                this.voiceCapabilities = data.capabilities || {};
+                this.voiceModelId = model;
+                if (!this.voices.includes(this.voice)) this.voice = '';
+            },
+            get supportsReference() {
+                return this.voiceModelId === this.modelId && this.voiceCapabilities.reference_audio === true;
+            },
+            get showSpeed() {
+                return this.voiceModelId === this.modelId && this.voiceCapabilities.speed !== false;
+            },
+            get showInstructions() {
+                return this.voiceModelId === this.modelId && this.voiceCapabilities.instructions !== false
+                    && (!this.referenceMode || this.voiceCapabilities.reference_instructions !== false);
+            },
+            get referenceLimit() {
+                return this.voiceCapabilities.max_reference_audio_bytes;
+            },
+            setReferenceMode(enabled) {
+                this.referenceMode = enabled && this.supportsReference;
+                if (!this.referenceMode) {
+                    this.clearReferenceFile();
+                    this.referenceText = '';
+                }
+            },
+            clearReferenceFile() {
+                if (this.referenceUrl) URL.revokeObjectURL(this.referenceUrl);
+                this.referenceUrl = '';
+                this.referenceFile = null;
+                this.referenceError = '';
+            },
+            selectReferenceFile(event) {
+                const file = event.target.files[0];
+                event.target.value = '';
+                if (!file || !this.referenceMode || !this.supportsReference) return;
+                this.clearReferenceFile();
+                if (!file.size || !/\.wav$/i.test(file.name)) {
+                    this.referenceError = t('media.speech.reference.invalid');
+                    return;
+                }
+                if (file.size > this.referenceLimit) {
+                    this.referenceError = t('media.speech.reference.too_large');
+                    return;
+                }
+                this.referenceFile = file;
+                this.referenceUrl = URL.createObjectURL(file);
             },
             get canSubmit() {
-                return !this.running && this.modelId && this.text.trim();
+                return !this.running && !!this.modelId && this.voiceModelId === this.modelId && !!this.text.trim()
+                    && (!this.referenceMode || (this.supportsReference && !!this.referenceFile && !!this.referenceText.trim()));
             },
             async submit() {
                 if (!this.canSubmit) return;
                 this.running = true;
                 this.error = '';
                 const started = performance.now();
+                const payload = { model: this.modelId, input: this.text, response_format: 'wav' };
+                if (!this.referenceMode && this.voice) payload.voice = this.voice;
+                if (this.showSpeed) payload.speed = Number(this.speed) || 1.0;
+                if (this.showInstructions && this.instructions.trim()) payload.instructions = this.instructions.trim();
                 try {
+                    if (this.referenceMode) {
+                        const file = this.referenceFile;
+                        const request = this.voiceRequest;
+                        payload.ref_text = this.referenceText.trim();
+                        payload.ref_audio = await new Promise((resolve, reject) => {
+                            const reader = new FileReader();
+                            reader.onload = () => resolve(reader.result.split(',', 2)[1]);
+                            reader.onerror = () => reject(new Error(t('media.speech.reference.read_error')));
+                            reader.readAsDataURL(file);
+                        });
+                        if (this.modelId !== payload.model || this.voiceRequest !== request || this.referenceFile !== file) return;
+                    }
                     const resp = await fetch('/v1/audio/speech', {
                         method: 'POST',
                         headers: this.headers(),
-                        body: JSON.stringify({
-                            model: this.modelId, input: this.text,
-                            voice: this.voice || undefined,
-                            speed: Number(this.speed) || 1.0,
-                            instructions: this.instructions.trim() || undefined,
-                            response_format: 'wav',
-                        }),
+                        body: JSON.stringify(payload),
                     });
                     if (!resp.ok) throw new Error(await errorText(resp));
                     const blob = await resp.blob();
                     this.results.unshift({
                         id: crypto.randomUUID(), url: URL.createObjectURL(blob),
-                        model: this.modelId, voice: this.voice, text: this.text,
+                        model: payload.model, voice: payload.voice, text: payload.input,
                         seconds: (performance.now() - started) / 1000,
                     });
                     this.refreshIcons();
@@ -174,7 +254,7 @@
             style: '',
             lyrics: '',
             score: '',
-            cot: 'full',
+            cot: '',
             seed: '',
             maxSeconds: '',
             odeSteps: '',
@@ -205,18 +285,31 @@
             loadModels() {
                 return this.fetchModels('audio_music');
             },
+            get musicModel() {
+                return this.models.find((model) => model.id === this.modelId)?.music;
+            },
+            get isAce() {
+                return this.musicModel?.adapter === 'ace_music';
+            },
+            get cotChoices() {
+                return this.musicModel?.cot_choices || ['full', 'melody', 'off'];
+            },
+            get selectedCot() {
+                return this.cotChoices.includes(this.cot) ? this.cot : this.musicModel?.defaults.cot || 'full';
+            },
             get canSubmit() {
                 return !this.running && this.modelId && this.style.trim();
             },
             get progressPct() {
-                const order = { score: 0, song: 1, latents: 2, decode: 3 };
+                const order = { score: 0, song: 1, latents: 2, decode: this.isAce ? 2 : 3 };
                 if (!(this.stage in order)) return 2;
                 const frac = this.total ? this.done / this.total : 0;
-                return Math.min(100, (order[this.stage] + frac) * 25);
+                return Math.min(100, (order[this.stage] + frac) * (this.isAce ? 100 / 3 : 25));
             },
             get progressText() {
                 if (!this.stage) return t('media.music.stage.loading');
-                const label = t(`media.music.stage.${this.stage}`);
+                const label = this.isAce && this.stage === 'score'
+                    ? t('media.music.cot') : t(`media.music.stage.${this.stage}`);
                 if (this.stage === 'song') return `${label} ${(this.done / 25).toFixed(1)} s`;
                 if (this.total) return `${label} ${this.done}/${this.total}`;
                 return label;
@@ -225,8 +318,8 @@
                 const num = (v) => (v === '' || v == null ? undefined : Number(v));
                 return {
                     model: this.modelId, style: this.style, lyrics: this.lyrics,
-                    score: this.cot === 'off' ? '' : this.score,
-                    cot: this.cot, seed: num(this.seed), max_seconds: num(this.maxSeconds),
+                    score: this.selectedCot === 'off' ? '' : this.score,
+                    cot: this.selectedCot, seed: num(this.seed), max_seconds: num(this.maxSeconds),
                     ode_steps: num(this.odeSteps), cfg_scale: num(this.cfgScale), stream: true,
                 };
             },
@@ -301,7 +394,7 @@
                 this.lyrics = item.lyrics;
                 this.score = item.score;
                 this.seed = item.seed;
-                if (this.cot === 'off') this.cot = 'full';
+                if (this.selectedCot === 'off') this.cot = 'full';
                 this.showAdvanced = true;
             },
             downloadResult(item) {

@@ -230,6 +230,172 @@ def test_audio_tabs_call_their_endpoints():
     assert "fetchModels('audio_music')" in AUDIO_SCRIPT
 
 
+def test_music_planning_uses_selected_model_capabilities():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for media behavior tests")
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const context = {window: {}};
+vm.runInNewContext(fs.readFileSync('omlx_web/static/js/media_audio.js', 'utf8'), context);
+const state = context.window.musicPlayground();
+state.models = [
+    {id: 'ace', music: {adapter: 'ace_music', defaults: {cot: 'melody'}, cot_choices: ['melody', 'full']}},
+    {id: 'yue2', music: {adapter: 'yue2', defaults: {cot: 'full'}, cot_choices: ['full', 'melody', 'off']}},
+];
+Object.assign(state, {modelId: 'ace', style: 'jazz', cot: 'off', score: 'X:1\nK:C\nCDEF'});
+assert.equal(state.isAce, true);
+assert.equal(state.body().cot, 'melody');
+assert.equal(state.body().score, state.score);
+assert.equal(state.body().ode_steps, undefined);
+state.cot = 'full';
+assert.equal(state.body().cot, 'full');
+Object.assign(state, {modelId: 'yue2', cot: ''});
+assert.equal(state.isAce, false);
+assert.equal(state.body().cot, 'full');
+state.cot = 'off';
+assert.equal(state.body().score, '');
+"""
+    result = subprocess.run([node, "-e", script], cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_speech_reference_payload_and_model_switch():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for media behavior tests")
+    script = r"""
+const assert = require('node:assert/strict');
+const {resolveObjectURL} = require('node:buffer');
+const {randomUUID} = require('node:crypto');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const models = {
+    qwen: {voices: [], capabilities: {
+        reference_audio: true, max_reference_audio_bytes: 32, reference_instructions: false,
+    }},
+    fish: {voices: [], capabilities: {
+        reference_audio: true, max_reference_audio_bytes: 32, instructions: false, speed: false,
+    }},
+    ming: {voices: ['US_Emma'], capabilities: {
+        reference_audio: true, max_reference_audio_bytes: 32,
+    }},
+    tiny: {voices: [], capabilities: {
+        reference_audio: true, max_reference_audio_bytes: 32, speed: false, reference_instructions: false,
+    }},
+    kokoro: {voices: ['af_heart'], capabilities: {reference_audio: false}},
+};
+const payloads = [], storage = new Map();
+let finishOldRequest;
+const response = model => ({ok: true, json: async () => models[model]});
+const context = {
+    window: {}, Blob, URL, performance, crypto: {randomUUID},
+    localStorage: {getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v)},
+    FileReader: class {
+        async readAsDataURL(file) {
+            this.result = 'data:audio/wav;base64,' + Buffer.from(await file.arrayBuffer()).toString('base64');
+            this.onload();
+        }
+    },
+    fetch: async (path, options) => {
+        if (path === '/v1/audio/voices?model=ming') {
+            return new Promise(resolve => { finishOldRequest = () => resolve(response('ming')); });
+        }
+        if (path.startsWith('/v1/audio/voices?model=')) return response(path.split('=')[1]);
+        assert.equal(path, '/v1/audio/speech');
+        payloads.push(JSON.parse(options.body));
+        return {ok: true, blob: async () => new Blob(['result'], {type: 'audio/wav'})};
+    },
+};
+(async () => {
+    vm.runInNewContext(fs.readFileSync('omlx_web/static/js/media_audio.js', 'utf8'), context);
+    const state = context.window.speechPlayground();
+    state.$nextTick = () => {};
+    Object.assign(state, {modelId: 'qwen', text: 'Hello', instructions: 'warm', speed: 1.25});
+    await state.loadVoices();
+    state.setReferenceMode(true);
+    assert.equal(state.canSubmit, false);
+    const pick = (name, value) => {
+        const file = new Blob([value], {type: 'audio/wav'});
+        file.name = name;
+        state.selectReferenceFile({target: {files: [file]}});
+    };
+    pick('reference.mp3', 'WAV');
+    assert.equal(state.referenceError, 'media.speech.reference.invalid');
+    pick('reference.wav', 'a'.repeat(33));
+    assert.equal(state.referenceError, 'media.speech.reference.too_large');
+    assert.equal(state.canSubmit, false);
+    pick('reference.WAV', 'WAV');
+    const preview = state.referenceUrl;
+    assert.equal(await resolveObjectURL(preview).text(), 'WAV');
+    state.referenceText = '   ';
+    await state.submit();
+    assert.deepEqual(payloads, []);
+    state.referenceText = '  Actual transcript.  ';
+    state.persist();
+    assert.deepEqual(JSON.parse(storage.get('omlx_media_speech_form')), {
+        modelId: 'qwen', text: 'Hello', voice: '', speed: 1.25, instructions: 'warm',
+    });
+    await state.submit();
+    assert.deepEqual(payloads[0], {
+        model: 'qwen', input: 'Hello', response_format: 'wav', speed: 1.25,
+        ref_audio: 'V0FW', ref_text: 'Actual transcript.',
+    });
+    state.clearReferenceFile();
+    assert.equal(resolveObjectURL(preview), undefined);
+    assert.equal(state.canSubmit, false);
+    pick('reference.wav', 'WAV');
+    const nextPreview = state.referenceUrl;
+
+    state.modelId = 'ming';
+    const oldRequest = state.loadVoices();
+    assert.equal(resolveObjectURL(nextPreview), undefined);
+    assert.deepEqual([state.referenceMode, state.referenceText, state.referenceFile], [false, '', null]);
+    state.modelId = 'kokoro';
+    await state.loadVoices();
+    finishOldRequest();
+    await oldRequest;
+    assert.equal(state.supportsReference, false);
+    assert.equal(state.voices[0], 'af_heart');
+    state.voice = 'af_heart';
+    await state.submit();
+    assert.deepEqual(payloads[1], {
+        model: 'kokoro', input: 'Hello', response_format: 'wav', voice: 'af_heart', speed: 1.25, instructions: 'warm',
+    });
+
+    state.modelId = 'fish';
+    await state.loadVoices();
+    await state.submit();
+    assert.deepEqual(payloads[2], {model: 'fish', input: 'Hello', response_format: 'wav'});
+    state.setReferenceMode(true);
+    pick('fish.wav', 'sample');
+    state.referenceText = 'Fish transcript.';
+    await state.submit();
+    assert.deepEqual(payloads[3], {
+        model: 'fish', input: 'Hello', response_format: 'wav', ref_audio: 'c2FtcGxl', ref_text: 'Fish transcript.',
+    });
+
+    state.modelId = 'tiny';
+    await state.loadVoices();
+    await state.submit();
+    assert.deepEqual(payloads[4], {
+        model: 'tiny', input: 'Hello', response_format: 'wav', instructions: 'warm',
+    });
+    state.setReferenceMode(true);
+    pick('tiny.wav', 'sample');
+    state.referenceText = 'Tiny transcript.';
+    await state.submit();
+    assert.deepEqual(payloads[5], {
+        model: 'tiny', input: 'Hello', response_format: 'wav', ref_audio: 'c2FtcGxl', ref_text: 'Tiny transcript.',
+    });
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, "-e", script], cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_entry_points_link_to_playground():
     navbar = (WEB / "templates/dashboard/_navbar.html").read_text(encoding="utf-8")
     chat = (WEB / "templates/chat.html").read_text(encoding="utf-8")

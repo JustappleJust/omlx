@@ -24,7 +24,7 @@ from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.decision import DecisionEngine
 from omlx.engine.vlm import VLMBatchedEngine, _VLMMediaPrompt
-from omlx.engine_pool import EngineEntry
+from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.exceptions import (
     InvalidRequestError,
     ModelNotFoundError,
@@ -1218,6 +1218,30 @@ class TestGetMaxContextWindow:
         """An unknown model id doesn't crash — falls through to the default."""
         self._mount_pool({})
         assert get_max_context_window("ghost-model") == 32768
+
+
+@pytest.mark.asyncio
+async def test_v1_models_describes_music_under_its_visible_alias(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text('{"model_type":"yue2"}')
+    state = ServerState()
+    pool = EnginePool()
+    pool._entries = {
+        "song": EngineEntry("song", str(tmp_path), "audio_music", "audio_music", 1),
+        "chat": EngineEntry("chat", str(tmp_path / "chat"), "llm", "batched", 1),
+    }
+    settings = ModelSettingsManager(tmp_path)
+    settings.set_settings("song", ModelSettings(model_alias="music"))
+    state.engine_pool = pool
+    state.settings_manager = settings
+    monkeypatch.setattr(srv, "_server_state", state)
+
+    response = await srv.list_models(True)
+    models = {m["id"]: m for m in json.loads(response.body)["data"]}
+    assert set(models) == {"chat", "music"}
+    assert models["music"]["music"]["adapter"] == "yue2"
+    assert models["music"]["music"]["defaults"]["ode_steps"] == 32
+    assert "music" not in models["chat"]
+    assert pool.get_entry("song").engine is None
 
 
 class TestExposedProfileModels:

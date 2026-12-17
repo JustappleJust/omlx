@@ -1509,6 +1509,14 @@ async def _run_realtime_voice(
             await watcher
 
 
+def _read_voice_metadata(path: Path) -> dict:
+    try:
+        metadata = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
 @router.get("/v1/audio/voices")
 async def list_model_voices(model: Optional[str] = None, realtime: bool = False):
     """List built-in speaker/voice names for a TTS model.
@@ -1517,11 +1525,9 @@ async def list_model_voices(model: Optional[str] = None, realtime: bool = False)
     model can pick, which can differ from its TTS voices, and adds the
     session's default ``instructions`` and its ``capabilities``.
 
-    Reads static metadata only — a ``voices/`` directory (Kokoro-style)
-    or the speaker table in ``config.json`` (Qwen3-TTS CustomVoice's
-    ``talker_config.spk_id``) — so the model does not need to be loaded.
-    Returns ``{"model": ..., "voices": [...]}``; an empty list means the
-    model has no named speakers (e.g. voice-cloning base models).
+    Reads static metadata only, so the model does not need to be loaded.
+    An empty ``voices`` list means the model has no named speakers.
+    The TTS response also describes supported controls in ``capabilities``.
     """
     if not model:
         raise HTTPException(
@@ -1536,39 +1542,51 @@ async def list_model_voices(model: Optional[str] = None, realtime: bool = False)
         )
 
     model_dir = Path(entry.model_path)
-    voices: list[str] = []
+    config = _read_voice_metadata(model_dir / "config.json")
     if realtime:
-        try:
-            config = json.loads((model_dir / "config.json").read_text())
-        except (OSError, ValueError):
-            config = {}
         return {
             "model": resolved,
             "voices": realtime_voice_names(config),
             "instructions": realtime_voice_instructions(config),
             "capabilities": realtime_voice_capabilities(config),
         }
+    model_type = config.get("model_type")
+    ming3 = is_ming3_config(config)
+    ming3_tiny = model_type == "lingv3_tts"
+    fish_drama3 = model_type == "fish_drama3"
+    qwen_base = model_type == "qwen3_tts" and config.get("tts_model_type") == "base"
+    qwen_reference = False
+    if qwen_base:
+        tokenizer = _read_voice_metadata(model_dir / "speech_tokenizer" / "config.json")
+        qwen_reference = isinstance(tokenizer.get("encoder_config"), dict)
+
     voices_dir = model_dir / "voices"
+    voices: list[str] = []
     if voices_dir.is_dir():
         voices = sorted({
             f.stem
             for f in voices_dir.iterdir()
             if f.suffix in (".safetensors", ".pt")
         })
+    elif model_type in SPEECH_MODEL_TYPES:
+        voices = list(VOICES)
+    elif ming3:
+        voices = list(MING3_VOICES)
     else:
-        try:
-            config = json.loads((model_dir / "config.json").read_text())
-        except (OSError, ValueError):
-            config = {}
         talker = config.get("talker_config") or {}
         spk = talker.get("spk_id") or config.get("spk_id") or {}
-        if config.get("model_type") in SPEECH_MODEL_TYPES:
-            voices = list(VOICES)
-        elif is_ming3_config(config):
-            voices = list(MING3_VOICES)
-        elif isinstance(spk, dict):
+        if isinstance(spk, dict):
             voices = sorted(spk.keys())
-    return {"model": resolved, "voices": voices}
+
+    capabilities: dict[str, bool | int] = {
+        "reference_audio": ming3 or ming3_tiny or fish_drama3 or qwen_reference,
+        "speed": not (fish_drama3 or ming3_tiny),
+        "instructions": not fish_drama3,
+        "reference_instructions": not (fish_drama3 or ming3_tiny or qwen_base),
+    }
+    if capabilities["reference_audio"]:
+        capabilities["max_reference_audio_bytes"] = MAX_REF_AUDIO_BASE64_BYTES // 4 * 3
+    return {"model": resolved, "voices": voices, "capabilities": capabilities}
 
 
 def _transcode_speech_output(wav_bytes: bytes, response_format: str) -> bytes:

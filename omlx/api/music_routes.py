@@ -16,13 +16,20 @@ import random
 import time
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
 from ..engine.audio_utils import audio_to_wav_bytes
 from ..exceptions import OutOfMemoryError
-from ..music_gen.base import MusicGenerationCancelledError, MusicGenParams, MusicOutput
+from ..music_gen.base import (
+    MusicGenerationCancelledError,
+    MusicGenParams,
+    MusicModelAdapter,
+    MusicOutput,
+)
+from ..music_gen.registry import find_adapter, music_available
 from ..server_metrics import get_server_metrics
 from .music_models import MusicGenerationRequest, MusicGenerationResponse
 
@@ -33,48 +40,71 @@ router = APIRouter()
 _PROGRESS_INTERVAL_S = 0.2
 
 
-@asynccontextmanager
-async def _acquire(model: str):
+def _resolve_music_entry(model: str):
     from omlx.server import (
-        EngineType,
         _pool_resolve_model_id,
         _server_state,
         get_claude_tier_aliases,
-        get_engine,
         get_engine_pool,
     )
 
-    # Reject a known non-music model before get_engine loads it.
     pool = get_engine_pool()
     resolved = _pool_resolve_model_id(
         pool, model, _server_state.settings_manager, get_claude_tier_aliases()
     )
-    entry = pool.get_entry(resolved)
-    if entry is not None and entry.engine_type != "audio_music":
-        raise HTTPException(
-            status_code=400,
-            detail=f"Model '{model}' is not a music-generation model (type: {entry.model_type}).",
-        )
-    leased: list = []
-    engine = await get_engine(model, EngineType.MUSIC, _lease=True, _leased_out=leased)
-    try:
-        yield engine, (leased[0] if leased else model)
-    finally:
-        if leased:
-            await get_engine_pool().release_engine(leased[0])
+    return pool.get_entry(resolved)
 
 
-def _params(req: MusicGenerationRequest) -> MusicGenParams:
-    return MusicGenParams(
+def _params(
+    req: MusicGenerationRequest, adapter: MusicModelAdapter | None
+) -> MusicGenParams:
+    params = MusicGenParams(
         style=req.style,
         lyrics=req.lyrics,
         score=req.score,
-        cot=req.cot,
+        cot=req.cot or (adapter.defaults.cot if adapter else "full"),
         seed=req.seed if req.seed is not None else random.randrange(2**31),
         cfg_scale=req.cfg_scale,
         max_seconds=req.max_seconds,
         ode_steps=req.ode_steps,
     )
+    if adapter is not None:
+        try:
+            adapter.validate_params(params)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+    return params
+
+
+@asynccontextmanager
+async def _acquire(req: MusicGenerationRequest):
+    from omlx.server import EngineType, get_engine, get_engine_pool
+
+    entry = _resolve_music_entry(req.model)
+    adapter = None
+    if entry is not None:
+        if entry.engine_type != "audio_music":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Model '{req.model}' is not a music-generation model (type: {entry.model_type}).",
+            )
+        model_path = Path(entry.model_path)
+        adapter = find_adapter(model_path)
+        if adapter is None or not music_available(model_path):
+            raise HTTPException(
+                status_code=503,
+                detail=f"Music backend unavailable for model '{req.model}'.",
+            )
+    params = _params(req, adapter)
+    leased: list[str] = []
+    engine = await get_engine(
+        req.model, EngineType.MUSIC, _lease=True, _leased_out=leased
+    )
+    try:
+        yield engine, (leased[0] if leased else req.model), params
+    finally:
+        if leased:
+            await get_engine_pool().release_engine(leased[0])
 
 
 def _response(
@@ -137,10 +167,9 @@ async def create_music(req: MusicGenerationRequest, raw: Request):
     plus the ABC score. ``stream=true`` sends ``progress`` SSE events, then a
     ``result`` event carrying the JSON response.
     """
-    params = _params(req)
     request_id = f"music-{uuid.uuid4().hex[:12]}"
     if not req.stream:
-        async with _acquire(req.model) as (engine, model_id):
+        async with _acquire(req) as (engine, model_id, params):
             out = await _generate(engine, params, request_id, raw)
         _record(model_id)
         if req.response_format == "json":
@@ -174,7 +203,7 @@ async def create_music(req: MusicGenerationRequest, raw: Request):
 
     async def run() -> None:
         try:
-            async with _acquire(req.model) as (engine, model_id):
+            async with _acquire(req) as (engine, model_id, params):
                 await queue.put(
                     ("progress", {"stage": "loaded", "done": 0, "total": 0})
                 )
@@ -207,10 +236,8 @@ async def create_music(req: MusicGenerationRequest, raw: Request):
 @router.post("/v1/audio/music/cancel")
 async def cancel_music(raw: Request):
     """Cancel every running song on the named model (``{"model": ...}``)."""
-    from omlx.server import get_engine_pool
-
     body = await raw.json()
-    entry = get_engine_pool().get_entry(body.get("model", ""))
+    entry = _resolve_music_entry(body.get("model", ""))
     if entry is None or entry.engine is None or entry.engine_type != "audio_music":
         return {"cancelled": False}
     return {"cancelled": entry.engine.cancel_all()}

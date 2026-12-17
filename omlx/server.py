@@ -234,6 +234,7 @@ from .engine.decision import DecisionEngine
 from .engine.image_gen import ImageGenEngine
 from .engine.music_gen import MusicGenEngine
 from .image_gen.registry import mflux_available
+from .music_gen.registry import find_adapter as find_music_adapter
 from .music_gen.registry import music_available
 from .engine_pool import (
     CLAUDE_DESKTOP_TIER_FAMILY,
@@ -854,7 +855,6 @@ if mflux_available():
         image_generation_router, dependencies=[Depends(verify_inference_api_key)]
     )
 
-# Include music-generation routes only when tiktoken (omlx[music]) is installed.
 if music_available():
     from .api.music_routes import router as music_router
 
@@ -4139,12 +4139,19 @@ async def list_models(_: bool = Depends(verify_inference_api_key)) -> JSONRespon
     # exclude would drop upstream fields like ``max_model_len: null``.
     # Per-item ``model_dump()`` honors each instance's own field config:
     # standard entries omit tier fields; aliases carry them.
-    return JSONResponse(
-        content={
-            "object": "list",
-            "data": [m.model_dump() for m in models],
-        }
-    )
+    data = []
+    pool = _server_state.engine_pool
+    for model in models:
+        item = model.model_dump()
+        if model.model_type == EngineType.MUSIC.value and pool is not None:
+            model_id = resolve_model_id(model.id)
+            entry = pool.get_entry(model_id) if model_id is not None else None
+            if entry is not None:
+                adapter = find_music_adapter(entry.model_path)
+                if adapter is not None:
+                    item["music"] = adapter.describe()
+        data.append(item)
+    return JSONResponse(content={"object": "list", "data": data})
 
 
 @app.get("/v1/models/status")

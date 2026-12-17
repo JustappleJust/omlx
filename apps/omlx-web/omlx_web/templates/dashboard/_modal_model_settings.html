@@ -370,7 +370,7 @@
                                 <option value="audio_music">{{ t('modal.model_settings.model_type_audio_music') }}</option>
                             </select>
                         </label>
-                        <label class="{{ ms_row }}" x-show="selectedModel?.model_type === 'audio_music'" x-cloak>
+                        <label class="{{ ms_row }}" x-show="selectedModel?.model_type === 'audio_music' && !selectedModel.music_fixed_quantize" x-cloak>
                             <span class="min-w-0">
                                 <span class="block {{ ms_row_label }}">{{ t('modal.model_settings.music_quantize') }}</span>
                                 <span class="{{ ms_row_hint }}">{{ t('modal.model_settings.music_quantize_hint') }}</span>

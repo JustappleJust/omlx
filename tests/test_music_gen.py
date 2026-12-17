@@ -1,19 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Music generation (YuE2): protocol, VAE tiling, discovery and pool wiring."""
+"""Music generation: adapters, protocol, VAE tiling, discovery and pool wiring."""
 
+import base64
+import io
 import json
+import wave
 from pathlib import Path
+from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from mlx.utils import tree_flatten
 
+from omlx import server
+from omlx.api import music_routes
+from omlx.engine.audio_utils import audio_to_wav_bytes
 from omlx.engine.music_gen import MusicGenEngine
 from omlx.engine_pool import EnginePool
 from omlx.model_discovery import _is_model_dir, detect_model_type, discover_models
 from omlx.model_settings import ModelSettings
-from omlx.music_gen.registry import is_music_component_dir, is_music_model_dir
+from omlx.music_gen.ace import AceMusicAdapter, _AceRuntime, _load_packed_lm
+from omlx.music_gen.base import (
+    MusicGenerationCancelledError,
+    MusicGenParams,
+    MusicOutput,
+)
+from omlx.music_gen.registry import (
+    is_music_component_dir,
+    is_music_model_dir,
+    music_available,
+)
 from omlx.music_gen.yue2 import protocol as proto
 from omlx.music_gen.yue2.adapter import find_vae_dir
 from omlx.music_gen.yue2.vae import VaeConfig, YuE2Vae
@@ -251,8 +271,8 @@ def test_pool_builds_music_engine_and_resizes_for_quantization(tmp_path):
     bf16 = entry.estimated_size
     pool.refresh_music_estimate(entry, ModelSettings(music_quantize="int8"))
     assert entry.estimated_size < bf16
-    assert pool._music_quantize_setting(None) == "bf16"
-    assert pool._music_quantize_setting(ModelSettings(music_quantize="ar8")) == "ar8"
+    assert pool._music_quantize_setting(entry, None) == "bf16"
+    assert pool._music_quantize_setting(entry, "ar8") == "ar8"
     a = pool._engine_runtime_signature(
         "YuE2-3B-bf16", ModelSettings(music_quantize="ar8")
     )
@@ -265,3 +285,210 @@ def test_pool_builds_music_engine_and_resizes_for_quantization(tmp_path):
 def test_engine_rejects_unknown_quantization():
     with pytest.raises(ValueError):
         MusicGenEngine("x", quantize="int4")
+
+
+def test_ace_availability_does_not_depend_on_tiktoken(tmp_path, monkeypatch):
+    ace = tmp_path / "ACE"
+    ace.mkdir()
+    (ace / "config.json").write_text(json.dumps({"model": "ace-music-v1-flash"}))
+    yue2 = make_yue2(tmp_path)
+    monkeypatch.setattr(
+        "omlx.music_gen.registry.importlib.util.find_spec", lambda _: None
+    )
+    assert music_available()
+    assert music_available(ace)
+    assert not music_available(yue2)
+
+
+class _TinyPackedLM(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(64, 4, bias=False)
+
+
+def test_ace_loader_strictly_loads_packed_affine_weights(tmp_path):
+    config = {"quantization": {"bits": 8, "mode": "affine", "group_size": 64}}
+    source = _TinyPackedLM()
+    nn.quantize(source, **config["quantization"])
+    path = tmp_path / "model.safetensors"
+    mx.save_safetensors(str(path), dict(tree_flatten(source.parameters())))
+    weights = mx.load(str(path))
+
+    model = _TinyPackedLM()
+    _load_packed_lm(model, weights, config)
+    assert model.proj.weight.dtype == mx.uint32
+    assert model.proj.weight.shape == (4, 16)
+    for param in ("weight", "scales", "biases"):
+        assert mx.array_equal(model.proj[param], weights[f"proj.{param}"]).item()
+    inputs = mx.arange(64, dtype=mx.float32)[None]
+    assert mx.array_equal(model.proj(inputs), source.proj(inputs)).item()
+
+    missing_biases = {k: v for k, v in weights.items() if k != "proj.biases"}
+    with pytest.raises(ValueError, match=r"proj\.biases"):
+        _load_packed_lm(_TinyPackedLM(), missing_biases, config)
+
+
+class _AceChunks:
+    def __init__(self):
+        self.closed = 0
+        self.calls = []
+
+    def generate(self, prompt, *, progress_callback, **kwargs):
+        self.calls.append((prompt, kwargs))
+        try:
+            progress_callback("plan", 1, 1024)
+            progress_callback("music", 25, 50)
+            yield SimpleNamespace(
+                audio=np.full((2, 2), 0.25),
+                sample_rate=48000,
+                prompt={"score": "draft", "music_tokens": [1]},
+                processing_time_seconds=1.0,
+            )
+            progress_callback("denoise", 25, 50)
+            progress_callback("decode", 50, 50)
+            yield SimpleNamespace(
+                audio=np.full((3, 2), -0.25),
+                sample_rate=48000,
+                prompt={"score": "X:1\nK:C\nC|", "music_tokens": [1, 2, 3]},
+                processing_time_seconds=2.0,
+            )
+        finally:
+            self.closed += 1
+
+
+def test_ace_generate_joins_pcm_and_uses_final_metadata():
+    adapter = AceMusicAdapter()
+    backend = _AceChunks()
+    stages = []
+    params = MusicGenParams(style="soft guitar", cot="melody", seed=42)
+    out = adapter.generate(
+        _AceRuntime(backend), params, lambda *args: stages.append(args)
+    )
+
+    assert backend.calls == [
+        (
+            "soft guitar",
+            {
+                "lyrics": "",
+                "score": None,
+                "generate_score": False,
+                "duration": 30.0,
+                "steps": 15,
+                "cfg_scale": 1.0,
+                "seed": 42,
+            },
+        )
+    ]
+    assert stages == [
+        ("score", 1, 1024),
+        ("song", 25, 50),
+        ("latents", 25, 50),
+        ("decode", 50, 50),
+    ]
+    assert out.score == "X:1\nK:C\nC|"
+    assert out.tokens == {"song": 3}
+    assert out.timings == {"total_s": 2.0}
+    assert out.audio.dtype == np.float32
+    with wave.open(io.BytesIO(audio_to_wav_bytes(out.audio, out.sample_rate))) as wav:
+        assert (wav.getnchannels(), wav.getframerate(), wav.getnframes()) == (
+            2,
+            48000,
+            5,
+        )
+        np.testing.assert_array_equal(
+            np.frombuffer(wav.readframes(5), dtype="<i2"),
+            [8191] * 4 + [-8191] * 6,
+        )
+
+
+def test_ace_cancel_closes_iterator_and_can_generate_again():
+    adapter = AceMusicAdapter()
+    backend = _AceChunks()
+    runtime = _AceRuntime(backend)
+    params = MusicGenParams(style="soft guitar", cot="full")
+
+    def cancel_during_denoise(stage, done, total):
+        if stage == "latents":
+            adapter.cancel(runtime)
+
+    with pytest.raises(MusicGenerationCancelledError):
+        adapter.generate(runtime, params, cancel_during_denoise)
+    assert backend.closed == 1
+    assert adapter.generate(runtime, params, lambda *_: None).audio.shape == (5, 2)
+    assert backend.calls[-1][1]["generate_score"] is True
+    assert backend.closed == 2
+
+
+@pytest.mark.parametrize(
+    "overrides, error",
+    [
+        ({"cot": "off"}, "supports cot"),
+        ({"max_seconds": 0.5}, "duration"),
+        ({"seed": 2**32}, "unsigned 32-bit"),
+        ({"cfg_scale": 0.0}, "positive"),
+    ],
+)
+def test_ace_validates_backend_limits(overrides, error):
+    args = {"style": "guitar", "cot": "melody", **overrides}
+    with pytest.raises(ValueError, match=error):
+        AceMusicAdapter().validate_params(MusicGenParams(**args))
+
+
+@pytest.mark.parametrize("family, default_cot", [("ace", "melody"), ("yue2", "full")])
+def test_music_route_applies_model_planning_default_to_sse(
+    tmp_path, monkeypatch, family, default_cot
+):
+    if family == "ace":
+        model_path = tmp_path
+        (model_path / "config.json").write_text('{"model":"ace-music-v1-flash"}')
+    else:
+        model_path = make_yue2(tmp_path)
+    entry = SimpleNamespace(engine_type="audio_music", model_path=str(model_path))
+    lease = []
+
+    async def release_engine(model_id):
+        lease.remove(model_id)
+
+    async def generate(params, request_id, on_progress):
+        assert params.cot == default_cot
+        on_progress("decode", 1, 1)
+        audio = np.array([[0.5, -0.5], [0.0, 0.25], [0.125, 0.0]])
+        return MusicOutput(audio, 48000, "", {}, {"song": 1})
+
+    async def get_engine(model, engine_type, *, _lease, _leased_out):
+        lease.append(model)
+        _leased_out.append(model)
+        return SimpleNamespace(generate=generate)
+
+    monkeypatch.setattr(music_routes, "_resolve_music_entry", lambda _: entry)
+    monkeypatch.setattr(music_routes, "music_available", lambda _: True)
+    monkeypatch.setattr(music_routes, "_record", lambda _: None)
+    monkeypatch.setattr(server, "get_engine", get_engine)
+    monkeypatch.setattr(
+        server,
+        "get_engine_pool",
+        lambda: SimpleNamespace(release_engine=release_engine),
+    )
+    app = FastAPI()
+    app.include_router(music_routes.router)
+    request = {"model": family, "style": "guitar", "seed": 42, "stream": True}
+    with TestClient(app) as client:
+        response = client.post("/v1/audio/music", json=request)
+    assert response.status_code == 200
+    assert not lease
+    assert (
+        'event: progress\ndata: {"stage": "decode", "done": 1, "total": 1}'
+        in response.text
+    )
+    result = json.loads(response.text.split("event: result\ndata: ", 1)[1])
+    assert (result["model"], result["seed"], result["tokens"]) == (
+        family,
+        42,
+        {"song": 1},
+    )
+    with wave.open(io.BytesIO(base64.b64decode(result["audio"])), "rb") as wav:
+        assert (wav.getnchannels(), wav.getframerate(), wav.getnframes()) == (
+            2,
+            48000,
+            3,
+        )

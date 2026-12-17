@@ -25,6 +25,7 @@ from omlx.model_discovery import (
     discover_models,
     discover_models_from_dirs,
     estimate_model_size,
+    estimate_music_model_size,
     estimate_text_only_model_size,
     format_size,
     is_helper_config_model_type,
@@ -33,6 +34,43 @@ from omlx.model_discovery import (
     model_directory_access_error,
     model_display_name,
 )
+
+
+@pytest.fixture
+def make_ace_checkpoint():
+    def make(path):
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "config.json").write_text('{"model":"ace-music-v1-flash"}')
+        for rel in ("lm", "lm/loop", "dit", "dit/tokenizer", "decoder", "drafter"):
+            (path / rel).mkdir()
+        for rel in (
+            "lm/loop/config.json",
+            "lm/tokenizer.json",
+            "lm/tokenizer_config.json",
+            "dit/config.json",
+            "dit/tokenizer/tokenizer.json",
+            "dit/tokenizer/tokenizer_config.json",
+            "decoder/config.json",
+        ):
+            (path / rel).write_text("{}")
+        (path / "lm/config.json").write_text(
+            json.dumps({
+                "model_type": "gemma3_text",
+                "quantization": {"bits": 8, "mode": "affine", "group_size": 64},
+            })
+        )
+        (path / "drafter/config.json").write_text('{"model_type":"gemma3_text"}')
+        for rel in (
+            "lm/model.safetensors",
+            "lm/loop/weights.safetensors",
+            "dit/weights.safetensors",
+            "decoder/weights.safetensors",
+            "drafter/model.safetensors",
+        ):
+            _write_safetensors(path / rel, {"weight": ("BF16", [64])})
+        return path
+
+    return make
 
 
 def _write_safetensors(path, tensors):
@@ -56,6 +94,21 @@ def _write_safetensors(path, tensors):
         f.write(struct.pack("<Q", len(blob)))
         f.write(blob)
         f.write(b"\x00" * offset)
+
+
+def test_discover_ace_bundle_without_serving_components(tmp_path, make_ace_checkpoint):
+    root = make_ace_checkpoint(tmp_path / "music")
+    for model_dir in (tmp_path, root):
+        models = discover_models(model_dir)
+        assert set(models) == {"music"}
+        model = models["music"]
+        assert model.model_type == model.engine_type == "audio_music"
+        assert model.model_path == str(root)
+    assert discover_models(root / "lm") == {}
+
+    size = models["music"].estimated_size
+    (root / "drafter/model.safetensors").unlink()
+    assert estimate_music_model_size(root, "bf16") == size
 
 
 class TestIsHelperConfigModelType:
@@ -2126,6 +2179,20 @@ class TestHfCacheDiscovery:
             models["mlx-community--Qwen3-8B-4bit"].source_repo_id
             == "mlx-community/Qwen3-8B-4bit"
         )
+
+    def test_discover_nested_ace_music_in_hf_cache(self, tmp_path, make_ace_checkpoint):
+        _, snapshot = self._make_hf_cache_entry(tmp_path, "acme", "ACE-8bit")
+        make_ace_checkpoint(snapshot)
+
+        models = discover_models(tmp_path)
+        assert set(models) == {"acme--ACE-8bit"}
+        model = models["acme--ACE-8bit"]
+        assert model.model_type == model.engine_type == "audio_music"
+        assert model.source_type == "hf_cache"
+        assert model.model_path == str(snapshot)
+
+        (snapshot / "dit/weights.safetensors").unlink()
+        assert discover_models(tmp_path) == {}
 
     def test_discover_multiple_hf_cache_models(self, tmp_path):
         """Multiple HF cache entries are all discovered."""

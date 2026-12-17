@@ -14,7 +14,7 @@ class MusicGenerationRequest(BaseModel):
     prompt: str | None = Field(default=None, max_length=4000)
     lyrics: str = Field(default="", max_length=20000)
     score: str = Field(default="", max_length=60000)
-    cot: Literal["off", "melody", "full"] = "full"
+    cot: Literal["off", "melody", "full"] | None = None
     seed: int | None = Field(default=None, ge=0, lt=2**63)
     cfg_scale: float | None = Field(default=None, ge=0, le=20)
     max_seconds: float | None = Field(default=None, gt=0, le=360)

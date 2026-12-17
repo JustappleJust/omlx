@@ -11,24 +11,55 @@
                         <option :value="m.id" x-text="m.id"></option>
                     </template>
                 </select>
-                <div x-show="voices.length">
-                    <label class="block text-xs font-medium text-neutral-500 mb-1">{{ t('media.speech.voice') }}</label>
-                    <select x-model="voice" class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm text-neutral-900">
+                <div x-show="voices.length && !referenceMode">
+                    <label for="speech-voice" class="block text-xs font-medium text-neutral-500 mb-1">{{ t('media.speech.voice') }}</label>
+                    <select id="speech-voice" x-model="voice" class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm text-neutral-900">
                         <option value="">{{ t('media.speech.voice_default') }}</option>
                         <template x-for="v in voices" :key="v"><option :value="v" x-text="v"></option></template>
                     </select>
                 </div>
+                <label x-show="supportsReference" class="flex items-center gap-2 text-sm text-neutral-700">
+                    <input type="checkbox" :checked="referenceMode" @change="setReferenceMode($event.target.checked)"
+                           class="accent-neutral-900">
+                    {{ t('media.speech.reference.enable') }}
+                </label>
+                <div x-show="referenceMode" class="space-y-2">
+                    <label for="speech-reference-file" class="block text-xs font-medium text-neutral-500">
+                        {{ t('media.speech.reference.file') }} <span x-text="referenceLimit ? `${referenceLimit / 1048576} MiB` : ''"></span>
+                    </label>
+                    <input x-show="!referenceFile" id="speech-reference-file" type="file" accept=".wav" @change="selectReferenceFile($event)"
+                           class="w-full text-sm text-neutral-700">
+                    <p x-show="referenceError" role="alert" x-text="referenceError" class="text-xs text-red-700"></p>
+                    <div x-show="referenceFile" class="space-y-1">
+                        <div class="flex items-center justify-between gap-2 text-xs text-neutral-500">
+                            <span class="truncate" x-text="referenceFile?.name"></span>
+                            <button type="button" @click="clearReferenceFile()" class="shrink-0 underline">
+                                {{ t('media.speech.reference.remove') }}
+                            </button>
+                        </div>
+                        <audio controls :src="referenceUrl || null" class="w-full"></audio>
+                    </div>
+                    <label for="speech-reference-text" class="block text-xs font-medium text-neutral-500">
+                        {{ t('media.speech.reference.transcript') }}
+                    </label>
+                    <textarea id="speech-reference-text" x-model="referenceText" rows="3"
+                              placeholder="{{ t('media.speech.reference.transcript_placeholder') }}"
+                              class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm text-neutral-900 resize-y"></textarea>
+                </div>
             </div>
 
             <div class="rounded-2xl border border-neutral-200 p-4 space-y-3">
-                <label class="block text-xs font-medium text-neutral-500">{{ t('media.speech.text') }}</label>
-                <textarea x-model="text" rows="7" @keydown.meta.enter="submit()" @keydown.ctrl.enter="submit()"
+                <label for="speech-text" class="block text-xs font-medium text-neutral-500">{{ t('media.speech.text') }}</label>
+                <textarea id="speech-text" x-model="text" rows="7" @keydown.meta.enter="submit()" @keydown.ctrl.enter="submit()"
                           placeholder="{{ t('media.speech.text_placeholder') }}"
                           class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm text-neutral-900 resize-y"></textarea>
-                <label class="block text-xs font-medium text-neutral-500">{{ t('media.speech.instructions') }}</label>
-                <input type="text" x-model="instructions" placeholder="{{ t('media.speech.instructions_placeholder') }}"
-                       class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm text-neutral-900">
-                <div class="space-y-1">
+                <div x-show="showInstructions" class="space-y-1">
+                    <label for="speech-instructions" class="block text-xs font-medium text-neutral-500">{{ t('media.speech.instructions') }}</label>
+                    <input id="speech-instructions" type="text" x-model="instructions"
+                           placeholder="{{ t('media.speech.instructions_placeholder') }}"
+                           class="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-sm text-neutral-900">
+                </div>
+                <div x-show="showSpeed" class="space-y-1">
                     <div class="flex justify-between text-xs text-neutral-500">
                         <span>{{ t('media.speech.speed') }}</span><span x-text="Number(speed).toFixed(2) + '×'"></span>
                     </div>

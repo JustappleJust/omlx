@@ -158,6 +158,12 @@ Web UI at `/admin` for real-time monitoring, model management, chat, benchmark, 
   <img src="docs/images/Screenshot 2026-02-10 at 00.45.34.png" alt="oMLX Admin Dashboard" width="720">
 </p>
 
+### Media Playground
+
+Open `/admin/media` for image, speech, and music generation. On the **Music** tab, select `ACE-Music-V1-Flash-8bit` after placing the complete checkpoint under a model directory, for example `~/.omlx/models/mlx-community/ACE-Music-V1-Flash-8bit/`. Keep its `lm/`, `dit/`, and `decoder/` directories together. Enter a style and optional lyrics, then generate and download a stereo WAV. [ACE Music](https://acemusic.ai) runs locally through MLX. The weights are not bundled; see the checkpoint's community license before offering a hosted music-generation service.
+
+On the **Speech** tab, models that support reference speech, such as Fish Audio Drama 3, let you attach one short WAV and enter its exact transcript. Use audio you have permission to use. Leave the reference off for ordinary speech synthesis.
+
 ### Experimental Multi-Mac Inference
 
 Source builds can split one downloaded language model across unequal-memory Macs
