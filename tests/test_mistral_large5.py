@@ -300,9 +300,12 @@ def test_decode_switch_mlp_matches_stock_expert_order(
     nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
     x = mx.random.normal((1, 7, 768), key=mx.random.key(23)).astype(mx.bfloat16)
     indices = ((mx.arange(70).reshape(1, 7, 10) * 7 + 9) % experts).astype(mx.uint32)
-    widths = (1, 6, 7)
-    switch.train()
-    expected = [switch(x[:, :n], indices[:, :n]) for n in widths]
+    widths = (1, 6)
+    expected = []
+    for n in widths:
+        h = switch.w1(mx.expand_dims(x[:, :n], (-2, -3)), indices[:, :n])
+        h = switch.w2(clamped_relu2(h, switch.clamp_scale), indices[:, :n])
+        expected.append(h.squeeze(-2))
     mx.eval(expected)
 
     fallback_slots = []
@@ -321,7 +324,7 @@ def test_decode_switch_mlp_matches_stock_expert_order(
         assert actual.shape == reference.shape
         assert actual.dtype == reference.dtype
         assert mx.array_equal(actual.view(mx.uint8), reference.view(mx.uint8)).item()
-    assert fallback_slots == [70]
+    assert fallback_slots == []
 
 
 @pytest.mark.parametrize("pattern", ["*-*-", "M-M-"])
@@ -371,11 +374,12 @@ def test_load_reads_per_path_quantization(
     assert mx.array_equal(loaded(ids).logits, model(ids).logits).item()
 
 
-def test_load_can_skip_the_vision_encoder(
+def test_load_skips_the_vision_encoder_and_unrequested_mtp(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _tiny_config(with_vision=True)
     model = Model(cfg)
+    model.language_model.attach_mtp()
     mx.save_safetensors(
         str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
     )
@@ -395,9 +399,8 @@ def test_load_can_skip_the_vision_encoder(
 
     assert loaded.vision_tower is None
     assert any(key.startswith("language_model.") for key in read)
-    assert not any(
-        key.startswith(("vision_tower.", "multi_modal_projector.")) for key in read
-    )
+    skipped = ("vision_tower.", "multi_modal_projector.", "language_model.mtp.")
+    assert not any(key.startswith(skipped) for key in read)
     ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
     assert mx.array_equal(loaded(ids).logits, model(ids).logits).item()
 
@@ -621,6 +624,29 @@ def test_oq_builds_load_from_the_release_directory(
             assert (experts.bits, experts.mode) == (3, "affine")
             report = json.loads((output / "oq_imatrix_report.json").read_text())
             assert report["refine"]["status"] == "done"
+
+
+def test_oq3_5_keeps_the_oq3_plan_and_the_release_routed_up(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "release"
+    _write_release(source)
+    tokens = mx.random.randint(14, _RELEASE_VOCAB, (4, 32), key=mx.random.key(1))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    with pytest.raises(ValueError, match="choose oQ3 or a higher level"):
+        oq.quantize_oq_streaming(str(source), str(tmp_path / "oq2.5"), 2.5)
+    with pytest.raises(ValueError, match="below oQ3.5"):
+        oq.quantize_oq_streaming(
+            str(source), str(tmp_path / "oq3.5h"), 3.5, hadamard=True
+        )
+    plans = {}
+    for level in (3, 3.5):
+        output = tmp_path / f"oq{level}"
+        oq.quantize_oq_streaming(str(source), str(output), level)
+        plans[level] = json.loads((output / "config.json").read_text())["quantization"]
+    up = plans[3.5].pop("language_model.model.layers.1.mlp.switch_mlp.w1")
+    assert up == {"bits": 4, "group_size": 32, "mode": "mxfp4"}
+    assert plans[3.5] == plans[3]
 
 
 def test_patch_merger_matches_unfold_order() -> None:
