@@ -115,6 +115,8 @@ dependencies = [
     "mlx-vlm @ git+https://github.com/Neywa-Labs/mlx-vlm@36494b42c7676081aa3c14878b3175b90c2fedf4",
     # mlx-vlm requires mlx-audio>=0.6.2 in the shared runtime.
     "mlx-audio @ git+https://github.com/Neywa-Labs/mlx-audio@a6fd88e302b25cbb65bba75fa95b62f9fe431e56",
+    # mlx-audio[music] uses this when an ACE plan omits the vocal language.
+    "py3langid>=0.3,<0.4",
     "Pillow>=9.0.0",
     "markitdown[pdf,docx,pptx]==0.1.9",
     # lxml: 6.2.0 stops passing nsmap to BeautifulSoup's parser target, so markitdown fails on every DOCX

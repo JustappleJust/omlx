@@ -15,6 +15,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from mlx.utils import tree_flatten
+from mlx_audio.music.models.ace_music.conditions import Condition, format_condition
 
 from omlx import server
 from omlx.api import music_routes
@@ -304,6 +305,13 @@ class _TinyPackedLM(nn.Module):
     def __init__(self):
         super().__init__()
         self.proj = nn.Linear(64, 4, bias=False)
+
+
+def test_ace_dit_infers_vocal_language_when_plan_omits_it():
+    lyrics = "[Chorus]\nWe will find our way home when the morning comes."
+    _, lyric_prompt = format_condition(Condition("Folk pop", lyrics, 30))
+
+    assert lyric_prompt == f"# Languages\nen\n\n# Lyric\n{lyrics}<|endoftext|>\n"
 
 
 def test_ace_loader_strictly_loads_packed_affine_weights(tmp_path):
