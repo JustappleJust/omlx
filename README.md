@@ -303,6 +303,55 @@ Gemini REST and Google Gen AI SDK clients can use the [stateless Gemini Develope
 
 The admin API for settings, models, downloads, quantization, and benchmarks takes the main API key as a Bearer token and also works in headless mode. See [Admin API](docs/admin-api.md).
 
+#### On-device macOS transcription
+
+`macos-transcribe` uses Apple's Speech framework on Apple Silicon (arm64) with
+macOS 26 or newer. It's off by default. Enable it under
+**Web Dashboard → Settings → Integrations**, then select `macos-transcribe` as
+the model. macOS app builds made with SDK 26 or newer and the release wheels
+include the helper. For an editable source checkout, run `make transcribe-helper`
+with the macOS 26 SDK or newer.
+
+The first request for a locale may need an internet connection to download
+Apple's speech assets. Once installed, transcription for that locale runs offline.
+Audio is decoded with AVFoundation or, when needed, a locally installed `ffmpeg`.
+
+```sh
+curl http://127.0.0.1:8000/v1/audio/transcriptions \
+  -H "Authorization: Bearer $OMLX_API_KEY" \
+  -F 'file=@recording.m4a' \
+  --form-string 'model=macos-transcribe' \
+  --form-string 'language=en-US' \
+  --form-string 'response_format=verbose_json'
+```
+
+With the OpenAI Python SDK, use your local oMLX API key and base URL:
+
+```python
+import os
+from pathlib import Path
+
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key=os.environ["OMLX_API_KEY"])
+result = client.audio.transcriptions.create(
+    model="macos-transcribe", file=Path("recording.m4a"), language="en-US"
+)
+print(result.text)
+```
+
+Set `language` to a supported ISO 639-1 code (such as `en`) or BCP 47 locale
+(such as `en-US`). If omitted, the helper uses a supported system-preferred
+locale; it does not detect the spoken language. The response formats are `json`,
+`text`, `verbose_json`, `srt`, and `vtt`. Set `stream=true` with
+`response_format=json` to receive server-sent events (SSE) for the uploaded file.
+Subtitles and segment times use Apple's reported audio ranges. Word timestamps
+come only from timed runs reported by Apple; missing timings are not estimated.
+
+Use `keywords` or `prompt` to suggest vocabulary and spellings. These are hints,
+not instructions or guarantees. The model does not support speaker diarization,
+logprobs, realtime audio, or custom temperature settings.
+
 #### Transcription with speaker labels
 
 Select an installed speech model that supports timed speaker attribution, such as VibeVoice-ASR or Nemotron 3.5 Transcribe. Send a multipart request with the model ID from `GET /v1/models`:
@@ -463,6 +512,7 @@ FastAPI Server (OpenAI / Anthropic API)
 | `make mcp` | Add MCP (Model Context Protocol) support |
 | `make dev` | Same as `make install`, with dev tools (`make dev-no-kernels` skips the kernels) |
 | `make kernels` | Delete any built native custom kernels, compile them again in place, and check that each one loads |
+| `make transcribe-helper` | Build the optional macOS transcription helper for an editable checkout (macOS 26 SDK or newer) |
 | `make web` | Rebuild the web UI CSS and normalize the translation files |
 | `make app` | Stage a runnable `oMLX.app` with freshly compiled native custom kernels |
 

@@ -103,6 +103,7 @@ temp/
 
 # Build artifacts
 /omlx/native/bin/macos-vision
+/omlx/native/bin/macos-transcribe
 packaging/_wheels/
 packaging/_export/
 packaging/_build/

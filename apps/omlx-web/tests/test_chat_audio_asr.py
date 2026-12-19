@@ -56,6 +56,8 @@ class TestChatAsrTemplate:
         stream_end = template.index("    // ===== Realtime microphone", stream_start)
         stream_transcription = template[stream_start:stream_end]
         assert "payload?.error?.message || payload?.detail" in stream_transcription
+        assert "data.type === 'error'" in stream_transcription
+        assert "throw new Error(data.error?.message" in stream_transcription
 
     def test_transcriptions_endpoint_used(self, template):
         assert "/v1/audio/transcriptions" in template

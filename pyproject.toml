@@ -268,6 +268,7 @@ include = ["omlx*"]
     "oqe_calibration_data.json",
     "oqe_refine_calibration_data.json",
     "native/bin/macos-vision",
+    "native/bin/macos-transcribe",
 ]
 "omlx.admin" = ["bench_corpora/*"]
 "omlx_web" = ["templates/**/*.html", "static/**/*", "i18n/*.json"]

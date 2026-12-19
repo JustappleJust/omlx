@@ -52,9 +52,10 @@ jobs:
           python -m pip install build setuptools wheel "cmake>=3.27" "nanobind==3.1.0" "mlx==0.32.5"
           export CMAKE_ARGS="-DPython_EXECUTABLE=$(python -c 'import sys; print(sys.executable)')"
           bash scripts/build_macos_vision.sh omlx/native/bin/macos-vision
+          bash scripts/build_macos_transcribe.sh omlx/native/bin/macos-transcribe
           python -m build --wheel --no-isolation
 
-      - name: Smoke-test wheel with native kernels and the Vision helper
+      - name: Smoke-test wheel with native kernels and both macOS helpers
         run: |
           echo "--- native artifacts in the wheel:"
           ls dist/*-macosx_*_arm64.whl
@@ -71,12 +72,17 @@ jobs:
           import mlx.core as mx
 
           from omlx.custom_kernels import native_kernel_status
-          from omlx.utils import macos_vision
+          from omlx.utils import macos_transcribe, macos_vision
 
           helper = macos_vision.executable()
           if helper is None:
               raise SystemExit("macOS Vision helper missing or not executable")
           subprocess.run([helper, "--version"], check=True, timeout=10)
+
+          transcribe = macos_transcribe.executable()
+          if transcribe is None:
+              raise SystemExit("macOS transcription helper missing or not executable")
+          subprocess.run([transcribe, "--version"], check=True, timeout=10)
 
           failed = []
           for pkg, report in native_kernel_status().items():

@@ -18,6 +18,8 @@ from PIL import Image
 
 import omlx.api.body_limit as body_limit
 import omlx.server as srv
+from omlx.admin import auth
+from omlx.admin import routes as admin_routes
 from omlx.api.body_limit import RequestBodySizeLimitMiddleware
 from omlx.api.thinking import extract_thinking
 from omlx.api.tool_calling import extract_tool_calls_with_thinking
@@ -48,6 +50,7 @@ from omlx.server import (
     get_sampling_params,
 )
 from omlx.settings import GlobalSettings
+from omlx.utils import macos_transcribe
 
 
 def _mock_pool() -> MagicMock:
@@ -448,6 +451,84 @@ class TestGenerationSpeedLog:
 
         assert prefill == 8.0
         assert generation == 16.0
+
+
+def test_macos_transcribe_discovery_follows_live_settings(tmp_path, monkeypatch):
+    settings = GlobalSettings(base_path=tmp_path)
+    settings.auth.api_key = "test-transcribe-key"
+    pool = EnginePool()
+    state = ServerState(
+        global_settings=settings, engine_pool=pool, api_key=settings.auth.api_key
+    )
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
+    monkeypatch.setattr(auth, "_get_global_settings", lambda: settings)
+    monkeypatch.setattr(macos_transcribe, "executable", lambda: tmp_path / "helper")
+    client = TestClient(
+        app, headers={"Authorization": f"Bearer {settings.auth.api_key}"}
+    )
+    settings_path = "/admin/api/global-settings"
+    model_path = "/v1/models/macos-transcribe"
+
+    def discovery():
+        models = client.get("/v1/models")
+        status = client.get("/v1/models/status")
+        assert models.status_code == status.status_code == 200
+        return models.json()["data"], status.json()
+
+    def assert_not_listed():
+        models, status = discovery()
+        assert models == status["models"] == []
+        assert client.get(model_path).status_code == 404
+
+    integrations = client.get(settings_path).json()["integrations"]
+    assert integrations["macos_transcribe_enabled"] is False
+    assert integrations["macos_transcribe_available"] is True
+    assert_not_listed()
+
+    saved = client.post(settings_path, json={"macos_transcribe_enabled": True})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["runtime_applied"] == ["integrations"]
+    persisted = GlobalSettings.load(base_path=tmp_path)
+    assert persisted.integrations.macos_transcribe_enabled is True
+    assert "macos_transcribe_available" not in persisted.integrations.to_dict()
+    (listed,), status = discovery()
+    retrieved = client.get(model_path)
+    assert retrieved.status_code == 200
+    assert retrieved.json() == listed
+    assert listed["id"] == "macos-transcribe"
+    assert listed["model_type"] == "audio_stt"
+    (virtual,) = status["models"]
+    assert (status["model_count"], status["loaded_count"]) == (1, 1)
+    assert (virtual["id"], virtual["model_type"], virtual["source_type"]) == (
+        "macos-transcribe",
+        "audio_stt",
+        "builtin",
+    )
+    assert virtual["realtime_stt"] is False
+    assert pool.get_entry("macos-transcribe") is None
+    pool._entries["macos-transcribe"] = EngineEntry(
+        model_id="macos-transcribe",
+        model_path=str(tmp_path / "macos-transcribe"),
+        model_type="llm",
+        engine_type="llm",
+        estimated_size=0,
+    )
+
+    monkeypatch.setattr(macos_transcribe, "executable", lambda: None)
+    availability_override = client.post(
+        settings_path, json={"macos_transcribe_available": True}
+    )
+    assert availability_override.status_code == 200, availability_override.text
+    integrations = client.get(settings_path).json()["integrations"]
+    assert integrations["macos_transcribe_enabled"] is True
+    assert integrations["macos_transcribe_available"] is False
+    assert_not_listed()
+
+    monkeypatch.setattr(macos_transcribe, "executable", lambda: tmp_path / "helper")
+    saved = client.post(settings_path, json={"macos_transcribe_enabled": False})
+    assert saved.status_code == 200, saved.text
+    assert_not_listed()
 
 
 class TestGetSamplingParams:

@@ -5,7 +5,7 @@ KERNEL_BUILD_DEPS = $(shell $(PYTHON) -c "import tomllib; \
 	reqs = tomllib.load(open('pyproject.toml', 'rb'))['build-system']['requires']; \
 	print(' '.join(repr(r) for r in reqs if r.startswith(('setuptools', 'cmake', 'nanobind'))))")
 
-.PHONY: install install-no-kernels mcp dev dev-no-kernels kernels clean-kernels vision-helper web app bench-image
+.PHONY: install install-no-kernels mcp dev dev-no-kernels kernels clean-kernels vision-helper transcribe-helper web app bench-image
 
 # Editable install of the server and the web UI, then the native custom kernels.
 install: install-no-kernels
@@ -44,6 +44,9 @@ clean-kernels:
 # Build the optional Swift Vision helper for an editable checkout.
 vision-helper:
 	bash scripts/build_macos_vision.sh
+
+transcribe-helper:
+	bash scripts/build_macos_transcribe.sh
 
 # Rebuild the web UI CSS and normalize its translation files.
 web:

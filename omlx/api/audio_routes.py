@@ -19,9 +19,10 @@ import os
 import re
 import tempfile
 import uuid
+from collections.abc import AsyncGenerator, Awaitable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, Optional, TypeVar
 
 import anyio
 from fastapi import (
@@ -29,12 +30,14 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Request,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
 )
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from PIL import Image
+from starlette.types import Receive, Scope, Send
 
 from ..engine.audio_utils import wav_bytes_to_pcm_frames, wav_header
 from ..engine.lfm3_speech import SPEECH_MODEL_TYPES, VOICES
@@ -54,7 +57,7 @@ from ..engine.vlm import (
 )
 from ..exceptions import InvalidRequestError, ModelNotFoundError
 from ..server_metrics import get_server_metrics
-from ..utils import gpu_power, macos_say
+from ..utils import gpu_power, macos_say, macos_transcribe
 from .audio_models import AudioSpeechRequest, AudioTranscriptionResponse
 
 logger = logging.getLogger(__name__)
@@ -444,9 +447,9 @@ async def _stream_speech_response(
 
 
 async def _stream_with_prefetched_chunk(
-    first_chunk: bytes,
-    stream: AsyncIterator[bytes],
-) -> AsyncIterator[bytes]:
+    first_chunk: bytes | str,
+    stream: AsyncIterator[bytes | str],
+) -> AsyncIterator[bytes | str]:
     """Yield a chunk fetched before response headers, then the rest of the stream."""
     try:
         yield first_chunk
@@ -512,8 +515,120 @@ async def _stream_transcription_events(
         _cleanup_tempfile(tmp_path)
 
 
+_NativeEvent = macos_transcribe.Ready | macos_transcribe.Segment
+_T = TypeVar("_T")
+_NATIVE_FORMATS = {"json", "text", "verbose_json", "srt", "vtt"}
+
+
+async def _until_disconnect(request: Request, operation: Awaitable[_T]) -> _T:
+    async def watch_disconnect() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            continue
+
+    job = asyncio.ensure_future(operation)
+    watcher = asyncio.create_task(watch_disconnect())
+    try:
+        done, _ = await asyncio.wait((job, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if watcher in done:
+            watcher.result()
+            raise HTTPException(status_code=499, detail="The transcription client disconnected.")
+        return job.result()
+    finally:
+        with anyio.CancelScope(shield=True):
+            for task in job, watcher:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(job, watcher, return_exceptions=True)
+
+
+class _NativeTranscriptionStream(StreamingResponse):
+    def __init__(self, first: str, events: AsyncGenerator[str, None]):
+        self._events = events
+        super().__init__(
+            _stream_with_prefetched_chunk(first, events),
+            media_type="text/event-stream",
+            headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self._events.aclose()
+
+
+async def _native_transcript_events(
+    events: AsyncGenerator[_NativeEvent, None],
+) -> AsyncGenerator[str, None]:
+    parts: list[str] = []
+    try:
+        async with contextlib.aclosing(events):
+            async for event in events:
+                if isinstance(event, macos_transcribe.Segment) and event.text:
+                    parts.append(event.text)
+                    yield _sse_event({"type": "transcript.text.delta", "delta": event.text})
+    except macos_transcribe.TranscriptionError as exc:
+        if not parts:
+            raise
+        yield _sse_event({"type": "error", "error": {"message": str(exc)}})
+        return
+    _record_audio_request(macos_transcribe.MODEL_ID)
+    yield _sse_event({"type": "transcript.text.done", "text": "".join(parts)})
+
+
+def _subtitle_time(seconds: float, separator: str) -> str:
+    whole, milliseconds = divmod(round(seconds * 1000), 1000)
+    minutes, secs = divmod(whole, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}{separator}{milliseconds:03d}"
+
+
+async def _native_transcript_response(
+    events: AsyncGenerator[_NativeEvent, None], response_format: str, granularities: set[str],
+) -> Response:
+    async with contextlib.aclosing(events):
+        ready = await anext(events)
+        assert isinstance(ready, macos_transcribe.Ready)
+        segments = [event async for event in events if isinstance(event, macos_transcribe.Segment)]
+    _record_audio_request(macos_transcribe.MODEL_ID)
+    text = "".join(segment.text for segment in segments)
+    if response_format == "json":
+        return JSONResponse({"text": text})
+    if response_format == "text":
+        return Response(text, media_type="text/plain")
+    if response_format == "verbose_json":
+        result = {"task": "transcribe", "language": ready.language, "duration": ready.duration, "text": text}
+        if "segment" in granularities:
+            result["segments"] = [
+                {"id": index, "start": s.start, "end": min(s.end, ready.duration), "text": s.text}
+                for index, s in enumerate(segments)
+            ]
+        if "word" in granularities:
+            result["words"] = [
+                {"word": word.word, "start": word.start, "end": min(word.end, ready.duration)}
+                for segment in segments for word in segment.words or ()
+            ]
+        return JSONResponse(result)
+
+    vtt = response_format == "vtt"
+    cues = ["WEBVTT\n\n"] if vtt else []
+    separator = "." if vtt else ","
+    for index, segment in enumerate(segments, 1):
+        if not vtt:
+            cues.append(f"{index}\n")
+        start = _subtitle_time(segment.start, separator)
+        end = _subtitle_time(min(segment.end, ready.duration), separator)
+        cue_text = segment.text.strip()
+        if vtt:
+            cue_text = cue_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        cues.append(f"{start} --> {end}\n{cue_text}\n\n")
+    return Response("".join(cues), media_type="text/vtt" if vtt else "application/x-subrip")
+
+
 @router.post("/v1/audio/transcriptions", response_model=AudioTranscriptionResponse)
 async def create_transcription(
+    request: Request,
     file: UploadFile = File(...),
     model: str = Form(...),
     language: Optional[str] = Form(None),
@@ -524,12 +639,20 @@ async def create_transcription(
     max_tokens: Optional[int] = Form(None, gt=0),
     word_timestamps: bool = Form(False),
     chunking_strategy: str | None = Form(None),
+    timestamp_granularities: list[str] | None = Form(None, alias="timestamp_granularities[]"),
+    languages: list[str] | None = Form(None, alias="languages[]"),
+    keywords: list[str] | None = Form(None, alias="keywords[]"),
+    include: list[str] | None = Form(None, alias="include[]"),
+    known_speaker_names: list[str] | None = Form(None, alias="known_speaker_names[]"),
+    known_speaker_references: list[str] | None = Form(None, alias="known_speaker_references[]"),
 ):
     """OpenAI-compatible audio transcription endpoint (Speech-to-Text).
 
     ``response_format=diarized_json`` returns speaker turns from backends with
     timed speaker labels, without streaming and with ``chunking_strategy``
-    omitted or ``auto``. Other formats and ``temperature`` are ignored.
+    omitted or ``auto``. The built-in ``macos-transcribe`` additionally serves
+    plain text, verbose JSON, and SRT/VTT subtitles. For other backends the
+    format defaults to JSON and ``temperature`` is ignored.
 
     ``stream=true`` switches the response to OpenAI's transcription SSE
     format: ``transcript.text.delta`` events with incremental text followed
@@ -555,8 +678,68 @@ async def create_transcription(
     ``{word, start, end, probability}`` objects. Default False preserves the
     existing response shape for every current caller.
     """
+    if model == macos_transcribe.MODEL_ID:
+        from omlx.server import _server_state
+
+        if not macos_transcribe.enabled(_server_state.global_settings):
+            raise HTTPException(status_code=404, detail="The macos-transcribe model is disabled.")
+        helper = macos_transcribe.executable()
+        if helper is None:
+            raise HTTPException(
+                status_code=503, detail="macos-transcribe requires Apple Silicon, macOS 26+, and the Speech helper."
+            )
+        if response_format not in _NATIVE_FORMATS:
+            raise HTTPException(status_code=400, detail=f"Unsupported macos-transcribe response_format: {response_format}.")
+        if stream and response_format != "json":
+            raise HTTPException(status_code=400, detail="macos-transcribe streaming requires response_format=json.")
+        if chunking_strategy not in (None, "auto"):
+            raise HTTPException(status_code=400, detail="macos-transcribe supports only automatic or omitted chunking.")
+        if temperature != 0.0 or max_tokens is not None or include or known_speaker_names or known_speaker_references:
+            raise HTTPException(
+                status_code=400,
+                detail="macos-transcribe does not support sampling options, max_tokens, logprobs, or speaker references.",
+            )
+        if languages is not None:
+            if language is not None or len(languages) != 1:
+                raise HTTPException(status_code=400, detail="macos-transcribe accepts a single language or one languages[] value.")
+            language = languages[0]
+        if language is not None and not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8}){0,8}", language):
+            raise HTTPException(status_code=400, detail="language must be an ISO 639-1 code or a BCP 47 language tag.")
+        if (timestamp_granularities or word_timestamps) and response_format != "verbose_json":
+            raise HTTPException(status_code=400, detail="macos-transcribe timestamps require response_format=verbose_json.")
+        granularities = set(timestamp_granularities or ["segment"])
+        if word_timestamps:
+            granularities.add("word")
+        if granularities - {"segment", "word"}:
+            raise HTTPException(status_code=400, detail="timestamp_granularities[] must contain word or segment.")
+        hints = [item.strip() for item in (keywords or []) + ([prompt] if prompt else []) if item.strip()]
+        if len(hints) > 100 or any(len(hint) > 100 for hint in hints):
+            raise HTTPException(status_code=400, detail="Provide at most 100 vocabulary hints of at most 100 characters each.")
+        audio = await _read_upload(file)
+        if not audio:
+            raise HTTPException(status_code=400, detail="The uploaded audio file is empty.")
+        native_events = macos_transcribe.transcribe(
+            helper, audio, file.filename or "audio.wav", language=language,
+            keywords=hints, words=response_format == "verbose_json" and "word" in granularities,
+        )
+        del audio
+        try:
+            if stream:
+                events = _native_transcript_events(native_events)
+                try:
+                    first = await _until_disconnect(request, anext(events))
+                except (HTTPException, asyncio.CancelledError):
+                    with anyio.CancelScope(shield=True):
+                        await events.aclose()
+                    raise
+                return _NativeTranscriptionStream(first, events)
+            return await _until_disconnect(
+                request, _native_transcript_response(native_events, response_format, granularities)
+            )
+        except macos_transcribe.TranscriptionError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
     from omlx.engine.stt import STTEngine
-    from omlx.exceptions import ModelNotFoundError
 
     diarized = response_format == "diarized_json"
     if diarized and (stream or chunking_strategy not in (None, "auto")):

@@ -6332,6 +6332,8 @@
                         if (this.currentChatId === chatId) this.scrollToBottom();
                     } else if (data.type === 'transcript.text.done') {
                         finalText = data.text ?? stream.streamingContent;
+                    } else if (data.type === 'error') {
+                        throw new Error(data.error?.message || 'Transcription failed');
                     }
                 }
             }

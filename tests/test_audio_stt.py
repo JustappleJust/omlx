@@ -9,9 +9,14 @@ tests build a tiny local checkpoint. Integration tests (marked
 @pytest.mark.slow) need a real model.
 """
 
+import asyncio
 import io
 import json
+import os
+import sys
 import wave
+from contextlib import aclosing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -29,6 +34,7 @@ from mlx_audio.stt.models.qwen3_asr.config import ModelConfig
 from mlx_audio.stt.models.qwen3_asr.qwen3_asr import Qwen3ASRModel
 
 from omlx.engine.stt import STTEngine
+from omlx.utils import macos_transcribe
 
 # ---------------------------------------------------------------------------
 # WAV fixture helpers
@@ -1400,6 +1406,185 @@ class TestSTTEndpointStreaming:
             data={"model": "whisper-tiny", "stream": "true"},
         )
         assert response.status_code >= 500
+
+
+# ---------------------------------------------------------------------------
+# Native macOS transcription
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def native_transcription(server_audio_client, monkeypatch, tmp_path):
+    from omlx.server import _server_state
+    from omlx.settings import GlobalSettings
+
+    settings = GlobalSettings()
+    settings.integrations.macos_transcribe_enabled = True
+    monkeypatch.setattr(_server_state, "global_settings", settings)
+    helper = tmp_path / "macos-transcribe"
+    control = tmp_path / "control.json"
+    trace = tmp_path / "trace.json"
+    helper.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys, threading\n"
+        "from pathlib import Path\n"
+        f"Path({str(trace)!r}).write_text(json.dumps({{\n"
+        "    'request': json.load(sys.stdin), 'path': sys.argv[1], 'pid': os.getpid()\n"
+        "}))\n"
+        f"control = json.loads(Path({str(control)!r}).read_text())\n"
+        "for event in control['events']:\n"
+        "    print(json.dumps(event), flush=True)\n"
+        "if control.get('wait'):\n"
+        "    threading.Event().wait()\n"
+        "sys.exit(control.get('status', 0))\n"
+    )
+    helper.chmod(0o700)
+    control.write_text(json.dumps({"events": [
+        {"type": "ready", "language": "en", "duration": 1.5},
+        {"type": "segment", "segment": {
+            "text": "Hello.", "start": 0.0, "end": 0.5,
+            "words": [{"word": "Hello", "start": 0.0, "end": 0.45}],
+        }},
+        {"type": "segment", "segment": {"text": " Goodbye.", "start": 1.0, "end": 1.6}},
+        {"type": "done"},
+    ]}))
+    monkeypatch.setattr(macos_transcribe, "executable", lambda: helper)
+    client, pool = server_audio_client
+    return SimpleNamespace(client=client, pool=pool, helper=helper, control=control, trace=trace)
+
+
+def _post_native(native, **form):
+    return native.client.post(
+        "/v1/audio/transcriptions",
+        files={"file": ("test.wav", TINY_WAV, "audio/wav")},
+        data={"model": "macos-transcribe", **form},
+    )
+
+
+def test_native_transcription_bypasses_pool_and_cleans_audio(native_transcription):
+    native = native_transcription
+    response = _post_native(native, **{"languages[]": ["en-US"], "keywords[]": ["Hello", "Goodbye"]})
+    assert response.status_code == 200
+    assert response.json() == {"text": "Hello. Goodbye."}
+    native.pool.get_engine.assert_not_awaited()
+    trace = json.loads(native.trace.read_text())
+    assert trace["request"] == {"language": "en-US", "keywords": ["Hello", "Goodbye"], "words": False}
+    assert not Path(trace["path"]).exists()
+
+
+@pytest.mark.parametrize(("response_format", "media_type", "body"), [
+    ("text", "text/plain", "Hello. Goodbye."),
+    ("srt", "application/x-subrip",
+     "1\n00:00:00,000 --> 00:00:00,500\nHello.\n\n2\n00:00:01,000 --> 00:00:01,500\nGoodbye.\n\n"),
+    ("vtt", "text/vtt",
+     "WEBVTT\n\n00:00:00.000 --> 00:00:00.500\nHello.\n\n00:00:01.000 --> 00:00:01.500\nGoodbye.\n\n"),
+])
+def test_native_text_and_subtitles(native_transcription, response_format, media_type, body):
+    response = _post_native(native_transcription, response_format=response_format)
+    assert response.status_code == 200
+    assert response.headers["content-type"].split(";")[0] == media_type
+    assert response.text == body
+
+
+def test_native_verbose_json_reports_only_requested_word_times(native_transcription):
+    native = native_transcription
+    response = _post_native(native, response_format="verbose_json", **{"timestamp_granularities[]": ["word"]})
+    assert response.status_code == 200
+    assert response.json() == {
+        "task": "transcribe", "language": "en", "duration": 1.5,
+        "text": "Hello. Goodbye.", "words": [{"word": "Hello", "start": 0.0, "end": 0.45}],
+    }
+    assert json.loads(native.trace.read_text())["request"]["words"] is True
+
+
+def test_native_streaming_deltas_and_final_text(native_transcription):
+    response = _post_native(native_transcription, stream="true")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert _sse_events(response.text) == [
+        {"type": "transcript.text.delta", "delta": "Hello."},
+        {"type": "transcript.text.delta", "delta": " Goodbye."},
+        {"type": "transcript.text.done", "text": "Hello. Goodbye."},
+    ]
+
+
+def test_native_stream_failure_after_delta_does_not_emit_done(native_transcription):
+    native = native_transcription
+    control = json.loads(native.control.read_text())
+    native.control.write_text(json.dumps({"events": control["events"][:2], "status": 70}))
+    response = _post_native(native, stream="true")
+    assert response.status_code == 200
+    assert _sse_events(response.text) == [
+        {"type": "transcript.text.delta", "delta": "Hello."},
+        {"type": "error", "error": {"message": "Apple Speech failed to complete the transcription."}},
+    ]
+    assert not Path(json.loads(native.trace.read_text())["path"]).exists()
+
+
+def test_native_empty_stream_and_error_before_first_delta(native_transcription):
+    native = native_transcription
+    control = json.loads(native.control.read_text())
+    native.control.write_text(json.dumps({"events": [control["events"][0], {"type": "done"}]}))
+    response = _post_native(native, stream="true")
+    assert _sse_events(response.text) == [{"type": "transcript.text.done", "text": ""}]
+    native.control.write_text(json.dumps({"events": [], "status": 69}))
+    response = _post_native(native, stream="true")
+    assert response.status_code == 503
+    assert "language assets" in response.text
+
+
+@pytest.mark.parametrize("form", [
+    {"response_format": "diarized_json"}, {"response_format": "srt", "stream": "true"},
+    {"languages[]": ["en", "fr"]}, {"include[]": ["logprobs"]}, {"temperature": "0.5"},
+    {"timestamp_granularities[]": ["word"]}, {"chunking_strategy": '{"type":"server_vad"}'},
+])
+def test_native_model_rejects_unsupported_openai_options(native_transcription, form):
+    response = _post_native(native_transcription, **form)
+    assert response.status_code == 400
+    assert not native_transcription.trace.exists()
+
+
+def test_native_transcription_inference_auth_and_upload_limit(native_transcription, monkeypatch):
+    from omlx.server import _server_state
+
+    native = native_transcription
+    monkeypatch.setattr(_server_state, "api_key", "local-test-inference-key")
+    monkeypatch.setattr("omlx.api.audio_routes._max_audio_upload_bytes", lambda: 1)
+    assert _post_native(native).status_code == 401
+    response = native.client.post(
+        "/v1/audio/transcriptions", files={"file": ("test.wav", TINY_WAV, "audio/wav")},
+        data={"model": "macos-transcribe"}, headers={"Authorization": "Bearer local-test-inference-key"},
+    )
+    assert response.status_code == 413
+    assert not native.trace.exists()
+
+
+@pytest.mark.asyncio
+async def test_native_job_cancellation_reaps_helper_and_releases_slot(native_transcription):
+    native = native_transcription
+    control = json.loads(native.control.read_text())
+    native.control.write_text(json.dumps({"events": control["events"][:1], "wait": True}))
+    async with aclosing(macos_transcribe.transcribe(
+        native.helper, TINY_WAV, "test.wav", language=None, keywords=[], words=False,
+    )) as events:
+        assert (await anext(events)).type == "ready"
+        trace = json.loads(native.trace.read_text())
+        pending = asyncio.create_task(anext(events))
+        asyncio.get_running_loop().call_soon(pending.cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+    with pytest.raises(ProcessLookupError):
+        os.kill(trace["pid"], 0)
+    assert not Path(trace["path"]).exists()
+    native.control.write_text(json.dumps(control))
+    assert _post_native(native).json() == {"text": "Hello. Goodbye."}
+
+
+def test_native_job_deadline_before_first_delta_returns_gateway_timeout(native_transcription, monkeypatch):
+    monkeypatch.setattr(macos_transcribe, "_TIMEOUT_SECONDS", 0)
+    response = _post_native(native_transcription, stream="true")
+    assert response.status_code == 504
+    assert "macOS transcription timed out" in response.text
 
 
 # ---------------------------------------------------------------------------

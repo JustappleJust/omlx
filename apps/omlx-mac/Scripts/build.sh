@@ -603,6 +603,7 @@ RSYNC_EXCLUDES=(
     --exclude='custom_kernels/*/csrc'
     --exclude='custom_kernels/include'
     --exclude='native/bin/macos-vision'
+    --exclude='native/bin/macos-transcribe'
     # Tailwind CLI left over from before the web UI moved to apps/omlx-web.
     --exclude='admin/tailwindcss-*'
 )
@@ -622,6 +623,13 @@ VISION_HELPER="$RESOURCES_DIR/omlx/native/bin/macos-vision"
 bash "$REPO_ROOT/scripts/build_macos_vision.sh" "$VISION_HELPER"
 codesign --force --sign - "$VISION_HELPER" >/dev/null 2>&1
 ok "  + signed macOS Vision helper"
+
+TRANSCRIBE_HELPER="$RESOURCES_DIR/omlx/native/bin/macos-transcribe"
+bash "$REPO_ROOT/scripts/build_macos_transcribe.sh" --skip-unsupported-sdk "$TRANSCRIBE_HELPER"
+if [ -x "$TRANSCRIBE_HELPER" ]; then
+    codesign --force --sign - "$TRANSCRIBE_HELPER" >/dev/null 2>&1
+    ok "  + signed macOS Transcription helper"
+fi
 
 log "Copying omlx_web package from source tree…"
 rm -rf "$RESOURCES_DIR/omlx_web"

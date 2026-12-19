@@ -273,7 +273,7 @@ from .prefill_helper.routes import router as prefill_helper_router
 from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_pool
 from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
-from .utils import gpu_power, macos_say, macos_vision
+from .utils import gpu_power, macos_say, macos_transcribe, macos_vision
 from .utils.network import is_loopback_bind
 from .utils.tokenizer import resolve_vocab_size
 
@@ -3769,19 +3769,19 @@ def _ane_prefill_status(pool) -> dict:
     return result
 
 
-def _markitdown_virtual_model_status() -> dict:
+def _builtin_model_status(model_id: str, model_type: str) -> dict:
     return {
-        "id": MARKITDOWN_MODEL_ID,
-        "model_path": "builtin://markitdown",
+        "id": model_id,
+        "model_path": f"builtin://{model_id}",
         "loaded": True,
         "is_loading": False,
         "loading_started_at": None,
         "estimated_size": 0,
         "actual_size": 0,
         "pinned": False,
-        "engine_type": "markitdown",
-        "model_type": "markitdown",
-        "config_model_type": "markitdown",
+        "engine_type": model_type,
+        "model_type": model_type,
+        "config_model_type": model_id,
         "thinking_default": None,
         "preserve_thinking_default": None,
         "source_type": "builtin",
@@ -3794,6 +3794,13 @@ def _markitdown_is_visible() -> bool:
     return markitdown_model_visible(_server_state.global_settings)
 
 
+def _macos_transcribe_is_visible() -> bool:
+    return (
+        macos_transcribe.enabled(_server_state.global_settings)
+        and macos_transcribe.executable() is not None
+    )
+
+
 def _with_markitdown_status(status: dict) -> dict:
     if not _markitdown_is_visible():
         return status
@@ -3801,7 +3808,7 @@ def _with_markitdown_status(status: dict) -> dict:
     augmented = dict(status)
     models = list(augmented.get("models", []))
     if not any(m.get("id") == MARKITDOWN_MODEL_ID for m in models):
-        models.append(_markitdown_virtual_model_status())
+        models.append(_builtin_model_status(MARKITDOWN_MODEL_ID, "markitdown"))
     augmented["models"] = models
     augmented["model_count"] = len(models)
     augmented["loaded_count"] = sum(1 for m in models if m.get("loaded"))
@@ -4051,6 +4058,9 @@ async def _list_visible_models() -> list[ModelInfo]:
         excluded_model_ids: set[str] = set()
         for m in status["models"]:
             model_id = m["id"]
+            if model_id == macos_transcribe.MODEL_ID:
+                excluded_model_ids.add(model_id)
+                continue
             display_id = model_id
             ms = None
             if settings_manager:
@@ -4176,7 +4186,17 @@ async def _list_visible_models() -> list[ModelInfo]:
             ModelInfo(id=macos_say.MODEL_ID, owned_by="omlx", model_type="audio_tts")
         )
 
-    models = [model for model in models if model.id != macos_vision.MODEL_ID]
+    models = [
+        model
+        for model in models
+        if model.id not in (macos_transcribe.MODEL_ID, macos_vision.MODEL_ID)
+    ]
+    if _macos_transcribe_is_visible():
+        models.append(
+            ModelInfo(
+                id=macos_transcribe.MODEL_ID, owned_by="omlx", model_type="audio_stt"
+            )
+        )
     if (
         macos_vision.enabled(_server_state.global_settings)
         and macos_vision.executable()
@@ -4231,7 +4251,12 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
     status = _with_exposed_profile_status(
         _with_markitdown_status(_server_state.engine_pool.get_status())
     )
-    for m in status["models"]:
+    models = [
+        m
+        for m in status["models"]
+        if macos_transcribe.MODEL_ID not in (m["id"], m.get("source_model_id"))
+    ]
+    for m in models:
         model_id = m["id"]
         if is_markitdown_model(model_id):
             m["max_context_window"] = None
@@ -4266,7 +4291,24 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
         m["max_tokens"] = _resolve_max_tokens(
             None, ms, _get_ocr_defaults(source_model_id)
         )
-    return status
+
+    if _macos_transcribe_is_visible():
+        models.append(
+            {
+                **_builtin_model_status(macos_transcribe.MODEL_ID, "audio_stt"),
+                "realtime_stt": False,
+                "max_context_window": None,
+                "max_tokens": None,
+                "is_favorite": False,
+                "is_hidden": False,
+            }
+        )
+    return {
+        **status,
+        "models": models,
+        "model_count": len(models),
+        "loaded_count": sum(1 for m in models if m.get("loaded")),
+    }
 
 
 @app.get("/v1/models/{model_id:path}", response_model=None)
