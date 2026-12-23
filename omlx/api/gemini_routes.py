@@ -109,6 +109,18 @@ def _chat_request(model: str, request: GenerateContentRequest) -> ChatCompletion
         raise InvalidRequestError(str(exc), field="contents") from exc
 
 
+async def _gateway_passthrough(model: str, method: str, http_request: Request):
+    """Forward a Gemini request unchanged when a Gemini-speaking provider serves it."""
+    from .. import server
+
+    target = server._gateway_target(model, "llm")
+    if target is None or target.provider.api_format not in ("gemini", "omlx"):
+        return None
+    return await server._server_state.gateway.handle_llm(
+        target, "gemini", await http_request.json(), http_request, gemini_method=method
+    )
+
+
 def _json(payload: dict) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
@@ -176,6 +188,9 @@ async def generate_content(
 ):
     from .. import server
 
+    forwarded = await _gateway_passthrough(model, "generateContent", http_request)
+    if forwarded is not None:
+        return forwarded
     chat = _chat_request(model, request)
     config = request.generation_config
     thoughts = bool(
@@ -199,6 +214,9 @@ async def stream_generate_content(
 ):
     from .. import server
 
+    forwarded = await _gateway_passthrough(model, "streamGenerateContent", http_request)
+    if forwarded is not None:
+        return forwarded
     chat = _chat_request(model, request)
     chat.stream = True
     config = request.generation_config
@@ -219,6 +237,9 @@ async def stream_generate_content(
 async def count_tokens(model: str, request: CountTokensRequest, http_request: Request):
     from .. import server
 
+    forwarded = await _gateway_passthrough(model, "countTokens", http_request)
+    if forwarded is not None:
+        return forwarded
     generation = request.generate_content_request
     if generation is None:
         generation = GenerateContentRequest(contents=request.contents)
@@ -236,6 +257,11 @@ async def _embed(
 ):
     from .. import server
 
+    target = server._gateway_target(model, "embedding")
+    if target is not None:
+        return await server._server_state.gateway.handle_gemini_embeddings(
+            target, await http_request.json(), batch=batch
+        )
     server._check_embedding_inference_available()
     items = []
     for request in requests:
@@ -337,6 +363,11 @@ async def create_interaction(request: InteractionRequest, http_request: Request)
 async def create_decision(request: GeminiDecisionRequest, http_request: Request):
     from .. import server
 
+    target = server._gateway_target(request.model, "decision")
+    if target is not None:
+        return await server._server_state.gateway.forward_json(
+            target, "decisions", await http_request.json(), path="/v1beta/decisions"
+        )
     return await server._serve_systemone(
         to_systemone_request(request),
         http_request,

@@ -511,6 +511,17 @@ class ModelNotFoundError(EnginePoolError):
         super().__init__(message)
 
 
+class GatewayModelError(EnginePoolError):
+    """Raised when a gateway model is asked to load as a local engine."""
+
+    def __init__(self, model_id: str):
+        self.model_id = model_id
+        super().__init__(
+            f"Model '{model_id}' is a gateway model served by a remote provider; "
+            "it cannot be loaded locally or used on this endpoint."
+        )
+
+
 class ModelTooLargeError(EnginePoolError):
     """Raised when a model cannot fit under the current memory ceiling."""
 

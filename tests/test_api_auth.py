@@ -893,3 +893,45 @@ class TestApiKeyLockout:
         with pytest.raises(auth.KeyLockout):
             auth.check_api_key(rebinding, lambda: pytest.fail("key compared"))
         assert auth.check_api_key(own_socket, lambda: True) is True
+
+
+class TestHiddenModelPolicy:
+    @pytest.mark.parametrize(
+        ("policy", "key", "allowed"),
+        [
+            ("list_only", "sub-key-1", True),
+            ("non_admin", "sub-key-1", False),
+            ("non_admin", "main-key", True),
+            ("disabled", "main-key", False),
+        ],
+    )
+    def test_hidden_model_access_follows_policy_and_key(
+        self, monkeypatch, tmp_path, policy, key, allowed
+    ):
+        import asyncio
+
+        from fastapi import HTTPException
+        from fastapi.security import HTTPAuthorizationCredentials
+
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.server.host = "0.0.0.0"
+        settings.auth.sub_keys = [SubKeyEntry(key="sub-key-1", name="sub")]
+        settings.model.hidden_model_policy = policy
+        manager = MagicMock()
+        manager.get_settings.return_value = SimpleNamespace(is_hidden=True)
+        monkeypatch.setattr(server._server_state, "api_key", "main-key")
+        monkeypatch.setattr(server._server_state, "global_settings", settings)
+        monkeypatch.setattr(server._server_state, "bind_host", "0.0.0.0")
+        monkeypatch.setattr(server._server_state, "settings_manager", manager)
+
+        async def request_model():
+            credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=key)
+            await server.verify_api_key(_mock_request(), credentials)
+            server.check_model_access("secret")
+
+        if allowed:
+            asyncio.run(request_model())
+            return
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(request_model())
+        assert exc_info.value.status_code == 404

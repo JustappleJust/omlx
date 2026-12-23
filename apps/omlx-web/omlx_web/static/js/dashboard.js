@@ -96,7 +96,7 @@
     ]);
     const DASHBOARD_MAIN_TABS = new Set(['status', 'cluster', 'settings', 'models', 'logs', 'bench']);
     const DASHBOARD_SETTINGS_TABS = new Set(['global', 'integrations', 'models', 'theme']);
-    const DASHBOARD_MODELS_TABS = new Set(['manager', 'downloader', 'quantizer', 'uploader']);
+    const DASHBOARD_MODELS_TABS = new Set(['manager', 'gateway', 'downloader', 'quantizer', 'uploader']);
     const DASHBOARD_BENCH_TABS = new Set(['throughput', 'accuracy', 'context']);
     const DASHBOARD_DOWNLOADER_SOURCES = new Set(['hf', 'ms', 'recommended']);
     const THEME_STORAGE_KEY = 'omlx-chat-theme';
@@ -186,7 +186,7 @@
                 base_path: '',
                 server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
                 tls: { enabled: false, port: 8443, cert_file: '', key_file: '' },
-                model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, single_model_mode: false },
+                model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, single_model_mode: false, hidden_model_policy: 'list_only' },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
                 scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
                 cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
@@ -314,6 +314,9 @@
             // Model settings modal
             showModelSettingsModal: false,
             selectedModel: null,
+            // Gateway-only fields of the model open in the settings modal
+            gatewayEdit: null,
+            _gatewayEditBaseline: null,
             moeOffloadFit: null,
             moeOffloadFitUrl: null,
             modelSettings: {
@@ -1550,6 +1553,7 @@
                             model_dirs: this.globalSettings.model.model_dirs.filter(d => d.trim()),
                             model_fallback: this.globalSettings.model.model_fallback,
                             hide_helper_models: this.globalSettings.model.hide_helper_models,
+                            hidden_model_policy: this.globalSettings.model.hidden_model_policy,
                             single_model_mode: this.globalSettings.model.single_model_mode,
                             memory_prefill_memory_guard: this.globalSettings.memory.prefill_memory_guard,
                             memory_guard_tier: this.globalSettings.memory.memory_guard_tier,
@@ -2168,7 +2172,7 @@
             },
 
             isDraftModelBaseCandidate(model) {
-                if (!model || model.virtual) return false;
+                if (!model || model.virtual || model.source_type === 'gateway') return false;
                 if (model.id === this.selectedModel?.id) return false;
                 return model.model_type === 'llm' || model.model_type === 'vlm' || !model.model_type;
             },
@@ -3183,10 +3187,20 @@
                 this.templateDeleteConfirm = null;
                 this.profileDraft = null;
                 const isDiffusion = this.isDiffusionModel(model);
-                this.activeProfileName = isDiffusion
+                const isGateway = model.source_type === 'gateway';
+                this.gatewayEdit = isGateway ? {
+                    upstream_model: model.gateway.upstream_model,
+                    llm_api: model.gateway.llm_api,
+                    enabled: model.gateway.enabled,
+                    max_output_tokens: model.gateway.max_output_tokens,
+                    forced_params_text: Object.keys(model.gateway.forced_params || {}).length
+                        ? JSON.stringify(model.gateway.forced_params, null, 2) : '',
+                } : null;
+                this._gatewayEditBaseline = JSON.stringify(this.gatewayEdit);
+                this.activeProfileName = isDiffusion || isGateway
                     ? null
                     : ((model.settings && model.settings.active_profile_name) || null);
-                if (isDiffusion) {
+                if (isDiffusion || isGateway) {
                     this.profiles = [];
                     this.templates = [];
                     this.profilesDrift = false;
@@ -3221,14 +3235,14 @@
                     model,
                     model.settings || {},
                 );
-                if (isDiffusion) {
+                if (isDiffusion || isGateway) {
                     this.profilesDrift = false;
                 } else {
                     this.computeDrift();
                 }
                 this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
                 this.showModelSettingsModal = true;
-                if (!preservingEdits) this.openPrefillHelper(model);
+                if (!preservingEdits && !isGateway) this.openPrefillHelper(model);
                 // Sync on the next frame: sections have no layout until the dialog opens.
                 this.$nextTick(() => {
                     if (this.$refs.modelSettingsBody) this.modelSettingsOnScroll(this.$refs.modelSettingsBody);
@@ -3980,6 +3994,7 @@
                         this.modelSettings = edited;
                         this._modelSettingsBaseline = form;
                     }
+                    if (this.gatewayEdit && !await this.saveGatewayEdit()) return;
                     const payload = this.buildModelSettingsPayload(this.modelSettings);
                     if (this._modelSettingsBaseline) {
                         // Send only edited fields so a stale form does not overwrite other changes.
@@ -3994,6 +4009,8 @@
                             }
                         }
                     }
+                    // A gateway model has no engine, so its MTP depth does not apply.
+                    if (this.gatewayEdit) delete payload.mtp_fixed_depth;
                     const response = await fetch(`/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/settings`, {
                         method: 'PUT',
                         headers: { 'Content-Type': 'application/json' },
@@ -4436,6 +4453,48 @@
                     setTimeout(() => window.location.reload(), 500);
                 };
                 tick();
+            },
+
+            get gatewayModels() {
+                return this.models.filter(m => m.source_type === 'gateway');
+            },
+
+            // Saves the modal's gateway section; returns false when the save failed.
+            async saveGatewayEdit() {
+                if (JSON.stringify(this.gatewayEdit) === this._gatewayEditBaseline) return true;
+                let forced = {};
+                const text = (this.gatewayEdit.forced_params_text || '').trim();
+                if (text) {
+                    try {
+                        forced = JSON.parse(text);
+                    } catch (e) {
+                        alert(window.t('gateway.error.forced_params_json'));
+                        return false;
+                    }
+                }
+                const model = this.selectedModel;
+                const response = await fetch(`/admin/api/gateway/models/${encodeURIComponent(model.id)}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        id: model.id,
+                        provider_id: model.gateway.provider_id,
+                        model_type: model.model_type,
+                        upstream_model: this.gatewayEdit.upstream_model,
+                        llm_api: this.gatewayEdit.llm_api,
+                        enabled: this.gatewayEdit.enabled,
+                        max_output_tokens: this.gatewayEdit.max_output_tokens || null,
+                        forced_params: forced,
+                    }),
+                });
+                if (response.ok) return true;
+                if (response.status === 401) {
+                    window.location.href = '/admin';
+                    return false;
+                }
+                const data = await response.json();
+                alert(this.formatApiError(data.detail) || window.t('js.error.save_model_settings_failed'));
+                return false;
             },
 
             get llmModels() {
@@ -5622,6 +5681,7 @@
 
             modelSizeLabel(model) {
                 if (!model) return '-';
+                if (model.source_type === 'gateway') return model.gateway.provider_name;
                 const estimated = model.estimated_size_formatted || '-';
                 if (model.is_loading) {
                     return estimated;

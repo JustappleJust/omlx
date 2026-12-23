@@ -128,9 +128,11 @@ def _resolve_model(model_id: str) -> str:
     Delegates to the same resolve_model_id used by LLM/chat endpoints,
     ensuring audio endpoints handle aliases consistently.
     """
-    from omlx.server import resolve_model_id
+    from omlx.server import check_model_access, resolve_model_id
 
-    return resolve_model_id(model_id) or model_id
+    resolved = resolve_model_id(model_id) or model_id
+    check_model_access(resolved)
+    return resolved
 
 
 def _get_settings_manager():
@@ -678,9 +680,12 @@ async def create_transcription(
     ``{word, start, end, probability}`` objects. Default False preserves the
     existing response shape for every current caller.
     """
-    if model == macos_transcribe.MODEL_ID:
-        from omlx.server import _server_state
+    from omlx.server import _gateway_target, _server_state
 
+    target = _gateway_target(model, "audio_stt")
+    if target is not None:
+        return await _server_state.gateway.forward_form(target, "transcriptions", request)
+    if model == macos_transcribe.MODEL_ID:
         if not macos_transcribe.enabled(_server_state.global_settings):
             raise HTTPException(status_code=404, detail="The macos-transcribe model is disabled.")
         helper = macos_transcribe.executable()
@@ -915,25 +920,34 @@ def _verify_ws_api_key(websocket: WebSocket, api_key: Optional[str]) -> bool:
     WebSocket connections from browsers cannot carry an Authorization
     header, so the key arrives inside the {"type": "start"} message.
     """
-    from omlx.server import _server_state, allows_unauthenticated_inference
+    from omlx.server import (
+        _server_state,
+        allows_unauthenticated_inference,
+        set_auth_role_for_key,
+    )
 
+    key = api_key if isinstance(api_key, str) else None
     if allows_unauthenticated_inference():
+        set_auth_role_for_key(key, fallback="anonymous")
         return True
     if _server_state.api_key is None:
         return True
     gs = _server_state.global_settings
     if gs is not None and gs.auth.skip_api_key_verification:
         return True
-    if not api_key or not isinstance(api_key, str):
+    if not key:
         return False
 
     from omlx.admin.auth import check_api_key, verify_any_api_key
 
     sub_keys = gs.auth.sub_keys if gs is not None else []
-    return check_api_key(
+    if not check_api_key(
         websocket,
-        lambda: verify_any_api_key(api_key, _server_state.api_key, sub_keys),
-    )
+        lambda: verify_any_api_key(key, _server_state.api_key, sub_keys),
+    ):
+        return False
+    set_auth_role_for_key(key, fallback="sub")
+    return True
 
 
 @realtime_router.websocket("/v1/audio/transcriptions/realtime")
@@ -983,8 +997,8 @@ async def realtime_transcription(websocket: WebSocket) -> None:
         return
     language = start.get("language") or None
 
-    resolved_model = _resolve_model(model_id)
     try:
+        resolved_model = _resolve_model(model_id)
         pool = _get_engine_pool()
     except HTTPException as exc:
         await _reject(str(exc.detail))
@@ -1306,7 +1320,11 @@ async def realtime_voice(websocket: WebSocket, model: str | None = None) -> None
                 f"to {gpu_power.MAX_WATTS}",
             )
             return
-    resolved_model = _resolve_model(model)
+    try:
+        resolved_model = _resolve_model(model)
+    except HTTPException:
+        await reject("model_not_found", f"Model '{model}' not found")
+        return
     try:
         pool = _get_engine_pool()
     except HTTPException as exc:
@@ -1794,10 +1812,17 @@ def _transcode_speech_output(wav_bytes: bytes, response_format: str) -> bytes:
 
 
 @router.post("/v1/audio/speech")
-async def create_speech(request: AudioSpeechRequest):
+async def create_speech(request: AudioSpeechRequest, http_request: Request):
     """OpenAI-compatible text-to-speech endpoint."""
     from omlx.engine.tts import TTSEngine
     from omlx.exceptions import ModelNotFoundError
+    from omlx.server import _gateway_target, _server_state
+
+    target = _gateway_target(request.model, "audio_tts")
+    if target is not None:
+        return await _server_state.gateway.forward_json(
+            target, "speech", await http_request.json()
+        )
 
     if not request.input or not request.input.strip():
         raise HTTPException(status_code=400, detail="'input' field must not be empty")
@@ -1818,8 +1843,6 @@ async def create_speech(request: AudioSpeechRequest):
                 detail="Streaming TTS currently only supports response_format='wav'",
             )
         streaming_interval = _resolve_tts_streaming_interval(request)
-
-    from omlx.server import _server_state
 
     if request.model == macos_say.MODEL_ID and macos_say.enabled(
         _server_state.global_settings
@@ -1935,6 +1958,7 @@ async def create_speech(request: AudioSpeechRequest):
 
 @router.post("/v1/audio/process")
 async def process_audio(
+    request: Request,
     file: UploadFile = File(...),
     model: str = Form(...),
 ):
@@ -1946,7 +1970,11 @@ async def process_audio(
     """
     from omlx.engine.sts import STSEngine
     from omlx.exceptions import ModelNotFoundError
+    from omlx.server import _gateway_target, _server_state
 
+    target = _gateway_target(model, "audio_sts")
+    if target is not None:
+        return await _server_state.gateway.forward_form(target, "process", request)
     pool = _get_engine_pool()
     resolved_model = _resolve_model(model)
 

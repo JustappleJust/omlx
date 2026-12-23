@@ -52,6 +52,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -252,6 +253,7 @@ from .engine_pool import (
 )
 from .exceptions import (
     EnginePoolError,
+    GatewayModelError,
     InsufficientMemoryError,
     InvalidRequestError,
     ModelBusyError,
@@ -264,6 +266,8 @@ from .exceptions import (
     RequestAbortedError,
     SchedulerQueueFullError,
 )
+from .gateway.config import GatewayStore
+from .gateway.service import GatewayService, GatewayTarget
 from .logging_config import configure_access_logging
 from .model_settings import (
     ModelSettings,
@@ -367,6 +371,7 @@ class ServerState:
     # Snapshot at init_server(). Settings may be edited while this process is
     # running, but routes, navigation, and Bonjour switch together on restart.
     distributed_inference_enabled: bool = False
+    gateway: GatewayService | None = None
 
 
 # Global server state instance
@@ -420,6 +425,46 @@ def _accepts_requests_without_key() -> bool:
     )
 
 
+# Who made the current inference request: "admin" (main key, or a server
+# that needs no key), "sub" (a sub key) or "anonymous". Calls made outside an
+# HTTP request keep the default.
+_auth_role: ContextVar[str] = ContextVar("omlx_auth_role", default="admin")
+
+
+def set_auth_role_for_key(api_key_value: str | None, *, fallback: str) -> None:
+    """Record whether a verified or optional key is the main (admin) key."""
+    main_key = _server_state.api_key
+    is_main = bool(api_key_value and main_key and compare_keys(api_key_value, main_key))
+    _auth_role.set("admin" if is_main else fallback)
+
+
+def check_model_access(model_id: str) -> None:
+    """Reject a hidden model when the hidden-model policy disables it."""
+    global_settings = _server_state.global_settings
+    settings_manager = _server_state.settings_manager
+    if global_settings is None or settings_manager is None:
+        return
+    policy = global_settings.model.hidden_model_policy
+    if policy == "list_only" or not settings_manager.get_settings(model_id).is_hidden:
+        return
+    if policy == "non_admin" and _auth_role.get() == "admin":
+        return
+    raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found.")
+
+
+def _presented_api_key(
+    request: FastAPIRequest, credentials: HTTPAuthorizationCredentials | None
+) -> str | None:
+    if credentials is not None:
+        return credentials.credentials
+    api_key_value = request.headers.get("x-api-key")
+    if api_key_value is None and is_gemini_path(request.url.path):
+        api_key_value = request.headers.get("x-goog-api-key")
+        if api_key_value is None:
+            api_key_value = request.query_params.get("key")
+    return api_key_value
+
+
 async def verify_api_key(
     request: FastAPIRequest,
     credentials: HTTPAuthorizationCredentials = Depends(security),
@@ -430,21 +475,15 @@ async def verify_api_key(
     Also accepts the x-api-key header as a fallback (Anthropic SDK compatibility).
     """
     if _accepts_requests_without_key():
+        _auth_role.set("admin")
         return True
     if _server_state.api_key is None:
         raise HTTPException(status_code=401, detail="API key required")
 
     global_settings = _server_state.global_settings
-    if credentials is not None:
-        api_key_value = credentials.credentials
-    else:
-        api_key_value = request.headers.get("x-api-key")
-        if api_key_value is None and is_gemini_path(request.url.path):
-            api_key_value = request.headers.get("x-goog-api-key")
-            if api_key_value is None:
-                api_key_value = request.query_params.get("key")
-        if api_key_value is None:
-            raise HTTPException(status_code=401, detail="API key required")
+    api_key_value = _presented_api_key(request, credentials)
+    if api_key_value is None:
+        raise HTTPException(status_code=401, detail="API key required")
 
     sub_keys = (
         global_settings.auth.sub_keys
@@ -458,6 +497,7 @@ async def verify_api_key(
         logger.warning("Rejected API key (fp=%s)", fingerprint_key(api_key_value))
         raise HTTPException(status_code=401, detail="Invalid API key")
 
+    set_auth_role_for_key(api_key_value, fallback="sub")
     return True
 
 
@@ -475,6 +515,10 @@ async def verify_inference_api_key(
 ) -> bool:
     """Allow the manual inference opt-in without changing management auth."""
     if allows_unauthenticated_inference():
+        set_auth_role_for_key(
+            _presented_api_key(request, credentials),
+            fallback="admin" if _accepts_requests_without_key() else "anonymous",
+        )
         return True
     return await verify_api_key(request, credentials)
 
@@ -837,6 +881,8 @@ async def lifespan(app: FastAPI):
     if _server_state.mcp_manager is not None:
         await _server_state.mcp_manager.stop()
         logger.info("MCP manager stopped")
+    if _server_state.gateway is not None:
+        await _server_state.gateway.close()
     if _server_state.engine_pool is not None:
         await _server_state.engine_pool.shutdown()
         _reset_boundary_snapshots_for_server()
@@ -898,12 +944,14 @@ except ImportError:
 from .admin.auth import (
     _RedirectToLogin,
     check_api_key,
+    compare_keys,
     fingerprint_key,
     is_local_origin,
     require_admin,
     set_web_ui_enabled,
     verify_any_api_key,
 )
+from .admin.gateway_routes import router as gateway_admin_router
 from .admin.routes import (
     configured_api_key,
     configured_custom_theme,
@@ -950,6 +998,7 @@ else:
     # Before admin_router so the page routes keep their original order.
     app.include_router(_web_ui.router)
 app.include_router(admin_router)
+app.include_router(gateway_admin_router)
 
 _cluster_routes_registered = False
 
@@ -1634,6 +1683,7 @@ async def get_engine(
             )
     else:
         model_id = _pool_resolve_model_id(pool, model_id, sm, get_claude_tier_aliases())
+    check_model_access(model_id)
     _wake_process_memory_enforcer(active=True)
 
     # Only thread optional kwargs through when they are needed, so the common
@@ -1693,6 +1743,8 @@ async def get_engine(
         raise HTTPException(status_code=409, detail=str(e))
     except ModelBusyError as e:
         raise HTTPException(status_code=409, detail=str(e))
+    except GatewayModelError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except EnginePoolError as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -2421,6 +2473,22 @@ def _pool_resolve_model_id(
     )
 
 
+def _fallback_model_id() -> str | None:
+    """Return the default model when unknown models fall back to it."""
+    global_settings = _server_state.global_settings
+    if global_settings is None or not global_settings.model.model_fallback:
+        return None
+    return _server_state.default_model
+
+
+def _gateway_target(model: str | None, endpoint: str) -> GatewayTarget | None:
+    """Return the gateway target serving a requested model, if any."""
+    gateway = _server_state.gateway
+    if gateway is None:
+        return None
+    return gateway.match(model, endpoint)
+
+
 def resolve_model_id(model_id: str | None) -> str | None:
     """Resolve a model alias to its real model ID.
 
@@ -2943,6 +3011,16 @@ def init_server(
         )
     _server_state.engine_pool.discover_models(dir_list, pinned_models)
     _server_state.engine_pool.apply_settings_overrides(_server_state.settings_manager)
+    _server_state.gateway = GatewayService(
+        GatewayStore(base_path),
+        _server_state.engine_pool,
+        _server_state.settings_manager,
+        resolve_model_id=resolve_model_id,
+        check_model_access=check_model_access,
+        fallback_model=_fallback_model_id,
+        default_max_tokens=lambda: _server_state.sampling.max_tokens,
+    )
+    _server_state.gateway.register_all()
 
     if _server_state.engine_pool.model_count == 0:
         logger.warning(
@@ -4155,17 +4233,23 @@ async def _list_visible_models() -> list[ModelInfo]:
             unservable = m.get("model_format") == "gguf" and bool(
                 await _server_state.engine_pool.external_engine_problem(model_id, ms)
             )
-            if is_hidden or is_hidden_helper or unservable:
+            is_gateway = m.get("source_type") == "gateway"
+            unavailable = is_gateway and not _server_state.gateway.is_available(
+                model_id
+            )
+            if is_hidden or is_hidden_helper or unservable or unavailable:
                 excluded_model_ids.add(model_id)
                 continue
             if ms is not None and ms.is_favorite:
                 favorite_ids.add(display_id)
+            # A gateway model's context comes from its provider, not from here.
+            max_model_len = None if is_gateway else get_max_context_window(model_id)
             models.append(
                 ModelInfo(
                     id=display_id,
                     owned_by="omlx",
                     model_type=m.get("model_type"),
-                    max_model_len=get_max_context_window(model_id),
+                    max_model_len=max_model_len,
                 )
             )
             extra_ids = (
@@ -4179,7 +4263,7 @@ async def _list_visible_models() -> list[ModelInfo]:
                         id=extra_id,
                         owned_by="omlx",
                         model_type=m.get("model_type"),
-                        max_model_len=get_max_context_window(model_id),
+                        max_model_len=max_model_len,
                     )
                 )
         # Both sets are needed by the exposed-profile and Claude tier-alias
@@ -4475,6 +4559,8 @@ async def load_model_public(model_id: str, _: bool = Depends(verify_api_key)):
         raise HTTPException(status_code=409, detail=str(e)) from e
     except ModelBusyError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
+    except GatewayModelError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except EnginePoolError as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
     except Exception as e:
@@ -4513,6 +4599,11 @@ async def create_embeddings(
     - float or base64 encoding format
     - Optional dimension reduction (with renormalization)
     """
+    target = _gateway_target(request.model, "embedding")
+    if target is not None:
+        return await _server_state.gateway.handle_openai_embeddings(
+            target, await http_request.json()
+        )
     _check_embedding_inference_available()
     # Validate the model up front (resolves + loads + type-checks) so a bad
     # model still 400/404s before we start the streaming response. The actual
@@ -4650,11 +4741,12 @@ def normalize_documents(documents: list[str] | list[dict]) -> list[str]:
     return result
 
 
-@app.post("/v1/rerank")
+@app.post("/v1/rerank", response_model=RerankResponse)
 async def create_rerank(
     request: RerankRequest,
+    http_request: FastAPIRequest,
     _: bool = Depends(verify_inference_api_key),
-) -> RerankResponse:
+) -> RerankResponse | Response:
     """
     Rerank documents by relevance to a query.
 
@@ -4680,6 +4772,11 @@ async def create_rerank(
     - Optional max_length to limit tokens per query-document pair
     - Optional return_documents to include document text in response
     """
+    target = _gateway_target(request.model, "reranker")
+    if target is not None:
+        return await _server_state.gateway.forward_json(
+            target, "rerank", await http_request.json()
+        )
     if _server_state.oq_manager and _server_state.oq_manager.is_quantizing:
         raise HTTPException(
             status_code=503,
@@ -4781,6 +4878,11 @@ async def create_systemone(
     }
     ```
     """
+    target = _gateway_target(request.model, "decision")
+    if target is not None:
+        return await _server_state.gateway.forward_json(
+            target, "systemone", await http_request.json()
+        )
     return await _serve_systemone(request, http_request)
 
 
@@ -4918,6 +5020,11 @@ async def create_decisions(
     }
     ```
     """
+    target = _gateway_target(request.model, "decision")
+    if target is not None:
+        return await _server_state.gateway.forward_json(
+            target, "decisions", await http_request.json()
+        )
     oq_manager = getattr(_server_state, "oq_manager", None)
     if oq_manager and oq_manager.is_quantizing:
         raise HTTPException(
@@ -5055,6 +5162,11 @@ async def create_completion(
 ):
     """Create a text completion."""
     _reject_lone_surrogates(request)
+    target = _gateway_target(request.model, "llm")
+    if target is not None:
+        return await _server_state.gateway.handle_llm(
+            target, "completions", await http_request.json(), http_request
+        )
     unsupported = [
         name
         for name, value in (("logprobs", request.logprobs), ("echo", request.echo))
@@ -5599,6 +5711,25 @@ async def _serve_chat_completion(
                 "This model does not support Gemini content generation.", field="model"
             )
         return await _create_markitdown_chat_completion(request, http_request)
+
+    target = _gateway_target(request.model, "llm")
+    if target is not None:
+        if count_only:
+            raise InvalidRequestError(
+                "countTokens needs a gateway model on a Gemini or oMLX provider.",
+                field="model",
+            )
+        if gemini:
+            return await _server_state.gateway.serve_hub(
+                target,
+                request.model_dump(exclude_none=True),
+                response_formatter=response_formatter,
+                stream_formatter=stream_formatter,
+                stream_media_type=stream_media_type,
+            )
+        return await _server_state.gateway.handle_llm(
+            target, "openai_chat", await http_request.json(), http_request
+        )
 
     request = await _preprocess_markitdown_files_for_llm(request)
     await resolve_remote_media(request.messages, _server_state.global_settings)
@@ -8763,6 +8894,11 @@ async def create_anthropic_message(
         f"messages={len(request.messages)}, stream={request.stream}, "
         f"max_tokens={request.max_tokens}"
     )
+    target = _gateway_target(request.model, "llm")
+    if target is not None:
+        return await _server_state.gateway.handle_llm(
+            target, "anthropic", await http_request.json(), http_request
+        )
     await resolve_remote_media(request.messages, _server_state.global_settings)
 
     web_search_response = await maybe_handle_anthropic_web_search(
@@ -9041,6 +9177,7 @@ async def create_anthropic_message(
 @app.post("/v1/messages/count_tokens")
 async def count_anthropic_tokens(
     request: TokenCountRequest,
+    http_request: FastAPIRequest,
     _: bool = Depends(verify_inference_api_key),
 ):
     """
@@ -9052,6 +9189,11 @@ async def count_anthropic_tokens(
     This is compatible with Anthropic's token counting API.
     """
     _reject_lone_surrogates(request)
+    target = _gateway_target(request.model, "llm")
+    if target is not None:
+        return await _server_state.gateway.count_anthropic_tokens(
+            target, await http_request.json()
+        )
     if _server_state.oq_manager and _server_state.oq_manager.is_quantizing:
         raise HTTPException(
             status_code=503,
@@ -9407,6 +9549,11 @@ async def create_response(
     logger.debug(
         f"Responses API request: model={request.model}, stream={request.stream}"
     )
+    target = _gateway_target(request.model, "llm")
+    if target is not None:
+        return await _server_state.gateway.handle_llm(
+            target, "responses", await http_request.json(), http_request
+        )
     await resolve_remote_media(request.input, _server_state.global_settings)
 
     load_start = time.perf_counter()

@@ -167,6 +167,11 @@ async def create_music(req: MusicGenerationRequest, raw: Request):
     plus the ABC score. ``stream=true`` sends ``progress`` SSE events, then a
     ``result`` event carrying the JSON response.
     """
+    from ..server import _gateway_target, _server_state
+
+    target = _gateway_target(req.model, "audio_music")
+    if target is not None:
+        return await _server_state.gateway.forward_json(target, "music", await raw.json())
     request_id = f"music-{uuid.uuid4().hex[:12]}"
     if not req.stream:
         async with _acquire(req) as (engine, model_id, params):

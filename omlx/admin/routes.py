@@ -69,6 +69,7 @@ from ..engine.transformers_engine import (
     transformers_engine_problem,
 )
 from ..exceptions import (
+    GatewayModelError,
     InsufficientMemoryError,
     ModelBusyError,
     ModelLoadingError,
@@ -133,6 +134,7 @@ from ..settings import (
     SPLASH_KV_FORMATS,
     SPLASH_MAX_CONCURRENT_REQUESTS,
     ConcurrentPriority,
+    HiddenModelPolicy,
     SubKeyEntry,
     burst_decode_env,
 )
@@ -468,6 +470,23 @@ def _profile_draft_problem(mgr, model_id: str, settings: dict, exposed) -> str |
     pool = _get_engine_pool()
     entry = pool.get_entry(model_id) if pool is not None else None
     return _draft_usability_problem(merged, set(settings), entry)
+
+
+# Per-model settings that apply to a gateway model; the rest configure engines.
+GATEWAY_MODEL_SETTINGS = frozenset(
+    {
+        "model_alias",
+        "additional_aliases",
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "presence_penalty",
+        "is_default",
+        "is_hidden",
+        "is_favorite",
+    }
+)
 
 
 class ModelSettingsRequest(BaseModel):
@@ -885,6 +904,7 @@ class GlobalSettingsRequest(BaseModel):
     model_fallback: bool | None = None
     hide_helper_models: bool | None = None
     single_model_mode: bool | None = None
+    hidden_model_policy: HiddenModelPolicy | None = None
 
     # Memory enforcement
     memory_prefill_memory_guard: bool | None = None
@@ -1635,6 +1655,8 @@ async def _apply_model_dirs_runtime(
             )
     except Exception as e:
         return False, f"Failed to discover models: {e}", settings_result
+    if _server_state.gateway is not None:
+        _server_state.gateway.register_all()
 
     dir_count = len(active_model_dirs)
     return (
@@ -2649,6 +2671,63 @@ def _model_dirs_for_display(global_settings: Any | None) -> list[Path]:
         return []
 
 
+def _gateway_model_row(model_info: dict, settings, server_state) -> dict:
+    """Describe a gateway model for the model manager and settings clients."""
+    model_id = model_info["id"]
+    target = server_state.gateway.target(model_id)
+    row = {
+        "id": model_id,
+        "model_path": "",
+        "display_name": model_id,
+        "loaded": False,
+        "is_loading": False,
+        "estimated_size": 0,
+        "estimated_size_formatted": format_size(0),
+        "actual_size": 0,
+        "actual_size_formatted": None,
+        "pinned": False,
+        "is_default": server_state.default_model == model_id,
+        "is_hidden": bool(settings and settings.is_hidden),
+        "is_favorite": bool(settings and settings.is_favorite),
+        "is_helper": False,
+        "engine_type": model_info["engine_type"],
+        "model_type": model_info["model_type"],
+        "config_model_type": "",
+        "model_context_length": None,
+        "thinking_default": None,
+        "preserve_thinking_default": None,
+        "reasoning_efforts": None,
+        "source_type": "gateway",
+        "source_repo_id": None,
+        "distributed": False,
+        "cluster": None,
+        "last_access": None,
+        "external_engines": [],
+        "dflash_compatible": False,
+        "dflash_compatibility_reason": "",
+        "mtp_compatible": False,
+        "mtp_compatibility_reason": "",
+        "is_paroquant": False,
+        "paroquant_reason": "",
+        "exposed_profiles": [],
+        "gateway": {
+            "provider_id": target.provider.id,
+            "provider_name": target.provider.name,
+            "api_format": target.provider.api_format,
+            "upstream_model": target.model.upstream_model,
+            "llm_api": target.model.llm_api,
+            "enabled": target.model.enabled,
+            "provider_enabled": target.provider.enabled,
+            "max_output_tokens": target.model.max_output_tokens,
+            "forced_params": target.model.forced_params,
+        },
+    }
+    row.update(_model_options(row, settings))
+    if settings:
+        row["settings"] = asdict(settings)
+    return row
+
+
 @router.get("/api/models")
 async def list_models(is_admin: bool = Depends(require_admin)):
     """
@@ -2713,6 +2792,9 @@ async def list_models(is_admin: bool = Depends(require_admin)):
     for model_info in models_status:
         model_id = model_info["id"]
         settings = all_settings.get(model_id)
+        if model_info.get("source_type") == "gateway":
+            models.append(_gateway_model_row(model_info, settings, server_state))
+            continue
 
         is_paroquant, paroquant_reason = _paroquant_compat_for_model(model_info)
         compat_ok, compat_reason = _dflash_compat_for_model(model_info)
@@ -3128,6 +3210,8 @@ async def load_model(
         await engine_pool.get_engine(model_id)
     except ModelNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except GatewayModelError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except (ModelTooLargeError, InsufficientMemoryError) as e:
         # Both mean "cannot fit": too large for the ceiling, or no room even
         # after eviction. Same mapping as the inference path in server.py.
@@ -3262,6 +3346,14 @@ async def update_model_settings(
     entry = engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
+    if entry.source_type == "gateway":
+        unsupported = request.model_fields_set - GATEWAY_MODEL_SETTINGS
+        if unsupported:
+            raise HTTPException(
+                status_code=400,
+                detail="Gateway models do not support: "
+                + ", ".join(sorted(unsupported)),
+            )
 
     # Get current settings
     current_settings = settings_manager.get_settings(model_id)
@@ -5435,6 +5527,7 @@ def _global_settings_response(global_settings):
             "model_fallback": global_settings.model.model_fallback,
             "hide_helper_models": global_settings.model.hide_helper_models,
             "single_model_mode": global_settings.model.single_model_mode,
+            "hidden_model_policy": global_settings.model.hidden_model_policy,
         },
         "memory": {
             "prefill_memory_guard": global_settings.memory.prefill_memory_guard,
@@ -5865,6 +5958,9 @@ async def update_global_settings(
         global_settings.model.single_model_mode = request.single_model_mode
         _get_engine_pool().single_model_mode = request.single_model_mode
         runtime_applied.append("single_model_mode")
+    if request.hidden_model_policy is not None:
+        global_settings.model.hidden_model_policy = request.hidden_model_policy
+        runtime_applied.append("hidden_model_policy")
 
     # Apply memory guard tier + custom ceiling change (Live)
     if (

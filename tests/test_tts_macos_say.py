@@ -62,6 +62,7 @@ def say(monkeypatch):
     with patch("omlx.server._server_state") as state:
         state.engine_pool, state.global_settings = pool, gs
         state.api_key, state.settings_manager = None, None
+        state.gateway = None
         yield SimpleNamespace(
             client=TestClient(app, raise_server_exceptions=False),
             settings=gs,

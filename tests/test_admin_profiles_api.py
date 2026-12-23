@@ -28,6 +28,7 @@ class _FakeEntry:
         self.engine_type = engine_type
         self.model_type = model_type
         self.config_model_type = config_model_type
+        self.source_type = "local"
         self.engine = None
         self.is_pinned = False
         self.is_loading = False

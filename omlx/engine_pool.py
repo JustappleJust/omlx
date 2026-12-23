@@ -65,6 +65,7 @@ from .engine.vlm import OCR_MODEL_GENERATION_DEFAULTS, VLMBatchedEngine
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
 from .exceptions import (
     DEFAULT_CEILING_ADVICE,
+    GatewayModelError,
     InsufficientMemoryError,
     ModelBusyError,
     ModelLoadingError,
@@ -1776,7 +1777,7 @@ class EnginePool:
             mid
             for mid in self._entries
             if mid not in discovered_ids
-            and self._entries[mid].source_type != "cluster"
+            and self._entries[mid].source_type not in ("cluster", "gateway")
             and self._entries[mid].engine is None
             and not self._entries[mid].is_loading
             and mid not in self._unloading_models
@@ -1881,6 +1882,8 @@ class EnginePool:
         settings could not be saved.
         """
         for model_id, entry in self._entries.items():
+            if entry.source_type == "gateway":
+                continue
             settings = settings_manager.get_settings(model_id)
             if entry.engine_type == "image" and settings.image_quantize is not None:
                 self.refresh_image_estimate(entry, settings)
@@ -1898,7 +1901,9 @@ class EnginePool:
 
         initial = {}
         for model_id, entry in self._entries.items():
-            if settings_manager.has_settings(model_id):
+            if entry.source_type == "gateway" or settings_manager.has_settings(
+                model_id
+            ):
                 continue
             values = self.recommended_sampling_settings(entry)
             if self._starts_with_lightning_mtp(entry):
@@ -2100,6 +2105,31 @@ class EnginePool:
             path,
         )
         return model_id, True
+
+    def register_gateway_model(self, model_id: str, model_type: str) -> None:
+        """Add or update the pool entry of a remote gateway model.
+
+        The entry makes the model resolvable and listed like a local one. It
+        never loads: requests for it are forwarded before the pool is asked
+        for an engine, and ``get_engine`` refuses it.
+        """
+        existing = self._entries.get(model_id)
+        if existing is not None and existing.source_type != "gateway":
+            raise ValueError(f"Model '{model_id}' already exists as a local model")
+        self._entries[model_id] = EngineEntry(
+            model_id=model_id,
+            model_path="",
+            model_type=model_type,
+            engine_type=self._MODEL_TYPE_TO_ENGINE[model_type],
+            estimated_size=0,
+            source_type="gateway",
+        )
+
+    def unregister_gateway_model(self, model_id: str) -> None:
+        """Remove a gateway model's pool entry."""
+        entry = self._entries.get(model_id)
+        if entry is not None and entry.source_type == "gateway":
+            del self._entries[model_id]
 
     def unregister_cluster_model(self, model_id: str) -> bool:
         """Remove an unloaded synthetic cluster entry after rollback/stop."""
@@ -3134,6 +3164,8 @@ class EnginePool:
             ModelLoadingError: If model is already being loaded
         """
         entry = self._entries.get(model_id)
+        if entry is not None and entry.source_type == "gateway":
+            raise GatewayModelError(model_id)
         if force_lm and entry is not None and not self._has_mlx_lm_path(entry):
             # The VLM engine is the only text engine for these families.
             force_lm = False

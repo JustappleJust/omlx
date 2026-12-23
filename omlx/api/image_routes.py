@@ -247,6 +247,13 @@ async def _run(
     "/v1/images/generations", response_model=ImageGenerationResponse
 )
 async def create_image(request: ImageGenerationRequest, raw: Request):
+    from ..server import _gateway_target, _server_state
+
+    target = _gateway_target(request.model, "image")
+    if target is not None:
+        return await _server_state.gateway.forward_json(
+            target, "images_generations", await raw.json()
+        )
     if request.model == macos_vision.MODEL_ID:
         raise HTTPException(
             status_code=400, detail="macos-vision only supports image edits."
@@ -390,7 +397,25 @@ async def _dispatch_edit(
 @router.post("/v1/images/edits", response_model=ImageGenerationResponse)
 async def edit_image(raw: Request):
     """Accept multipart uploads or JSON with base64-encoded references."""
-    if raw.headers.get("content-type", "").startswith("multipart/form-data"):
+    from ..server import _gateway_target, _server_state
+
+    multipart = raw.headers.get("content-type", "").startswith("multipart/form-data")
+    if multipart:
+        model = (await raw.form()).get("model")
+    else:
+        try:
+            payload = await raw.json()
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON body: {e}") from e
+        model = payload.get("model") if isinstance(payload, dict) else None
+    target = _gateway_target(model if isinstance(model, str) else None, "image")
+    if target is not None:
+        if multipart:
+            return await _server_state.gateway.forward_form(target, "images_edits", raw)
+        return await _server_state.gateway.forward_json(
+            target, "images_edits", await raw.json()
+        )
+    if multipart:
         async with raw.form() as form:
             uploads = [
                 value
@@ -406,10 +431,6 @@ async def edit_image(raw: Request):
                 and isinstance(value, str)
             }
             return await _dispatch_edit(raw, fields, uploads, form.get("mask"))
-    try:
-        payload = await raw.json()
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {e}") from e
     return await _dispatch_edit(raw, payload)
 
 

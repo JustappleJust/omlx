@@ -502,6 +502,18 @@
                                               class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
                                     </button>
                                 </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div class="flex-1 min-w-0">
+                                        <label class="text-sm text-neutral-700">{{ t('settings.model.hidden_model_policy.label') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.model.hidden_model_policy.description') }}</p>
+                                    </div>
+                                    <select x-model="globalSettings.model.hidden_model_policy"
+                                            class="flex-shrink-0 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        <option value="list_only">{{ t('settings.model.hidden_model_policy.list_only') }}</option>
+                                        <option value="non_admin">{{ t('settings.model.hidden_model_policy.non_admin') }}</option>
+                                        <option value="disabled">{{ t('settings.model.hidden_model_policy.disabled') }}</option>
+                                    </select>
+                                </div>
                                 <div class="px-6 py-4">
                                     <div class="flex items-center justify-between mb-3">
                                         <div class="flex items-center gap-2">
@@ -2293,6 +2305,9 @@
                                                   @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.helper_tooltip'))"
                                                   @mouseleave="hideTip()"
                                                   x-text="window.t('settings.models.table.helper_badge')"></span>
+                                            <span x-show="model.source_type === 'gateway'" x-cloak
+                                                  class="badge bg-neutral-100 text-neutral-500 border-neutral-200"
+                                                  x-text="window.t('gateway.badge')"></span>
                                             <span x-show="model.is_hidden" x-cloak
                                                   class="badge bg-neutral-100 text-neutral-500 border-neutral-200"
                                                   @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.hidden_tooltip'))"
@@ -2323,7 +2338,7 @@
 
                                         <!-- Pin Toggle -->
                                         <div class="hidden sm:flex w-12 justify-center flex-shrink-0">
-                                            <template x-if="!model.virtual">
+                                            <template x-if="!model.virtual && model.source_type !== 'gateway'">
                                                 <button
                                                     @click="updateModelSetting(model.id, 'is_pinned', !model.pinned)"
                                                     @mouseenter="showTip($event.currentTarget, model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip'))"
@@ -2341,7 +2356,7 @@
                                                     ></span>
                                                 </button>
                                             </template>
-                                            <template x-if="model.virtual">
+                                            <template x-if="model.virtual || model.source_type === 'gateway'">
                                                 <span class="text-xs text-neutral-300">—</span>
                                             </template>
                                         </div>

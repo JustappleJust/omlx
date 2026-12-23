@@ -115,6 +115,7 @@ class TestModelsListAudio:
             mock_state.hf_downloader = None
             mock_state.ms_downloader = None
             mock_state.mcp_manager = None
+            mock_state.gateway = None
             mock_state.api_key = None
             mock_state.settings_manager = MagicMock()
             mock_state.settings_manager.get_settings.return_value = MagicMock(
@@ -138,6 +139,7 @@ class TestModelsListAudio:
             mock_state.hf_downloader = None
             mock_state.ms_downloader = None
             mock_state.mcp_manager = None
+            mock_state.gateway = None
             mock_state.api_key = None
             mock_state.settings_manager = MagicMock()
             mock_state.settings_manager.get_settings.return_value = MagicMock(

@@ -481,10 +481,11 @@ def test_embedding_audio_toggle_is_outside_the_llm_only_list():
     html = _model_settings_template()
     finder = _GateFinder("Embedding audio input")
     finder.feed(html)
-    assert finder.gates == [
-        "{{ ms_llm }} || selectedModel?.embedding_audio_supported"
-        " || modelSettings.external_engines.length"
-    ]
+    assert finder.gates == ["{{ ms_advanced }}"]
+    assert (
+        '{% set ms_advanced = "(" ~ ms_llm ~ " || selectedModel?.embedding_audio_supported'
+        ' || modelSettings.external_engines.length) && " ~ ms_local %}'
+    ) in html
 
     section = _section(
         html,
@@ -503,7 +504,7 @@ def test_embedding_context_window_is_in_basic_settings():
         "<!-- Generation defaults (LLM/VLM only) -->",
     )
     row = _section(basic, "<!-- Embedding context window -->", "</label>")
-    assert "x-show=\"selectedModel?.model_type === 'embedding'\"" in row
+    assert "x-show=\"selectedModel?.model_type === 'embedding' && {{ ms_local }}\"" in row
     assert 'x-model.number="modelSettings.max_context_window"' in row
 
 
@@ -1113,7 +1114,7 @@ def test_reranker_context_window_is_in_basic_settings():
         "<!-- Generation defaults (LLM/VLM only) -->",
     )
     row = _section(basic, "<!-- Reranker context window -->", "</label>")
-    assert "x-show=\"selectedModel?.model_type === 'reranker'\"" in row
+    assert "x-show=\"selectedModel?.model_type === 'reranker' && {{ ms_local }}\"" in row
     assert 'x-model.number="modelSettings.max_context_window"' in row
     assert "t('modal.model_settings.reranker_context_window_hint')" in row
 

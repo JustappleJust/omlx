@@ -279,6 +279,31 @@ class ServerSettings:
         )
 
 
+HiddenModelPolicy = Literal["list_only", "non_admin", "disabled"]
+HIDDEN_MODEL_POLICIES: tuple[str, ...] = get_args(HiddenModelPolicy)
+
+
+def write_private_json(path: Path, data: Any) -> None:
+    """Atomically write JSON readable only by the owner (mode 0o600)."""
+    # The temp name embeds the pid: with a shared name, two processes saving
+    # at once interleave inside the same temp file and the rename publishes
+    # the mix. The rename carries the temp file's 0o600 mode onto the target.
+    temp_file = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        with os.fdopen(
+            os.open(temp_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_file, path)
+    except OSError:
+        temp_file.unlink(missing_ok=True)
+        raise
+
+
 @dataclass
 class ModelSettings:
     """Model configuration settings."""
@@ -290,6 +315,8 @@ class ModelSettings:
         False  # Hide dFlash/Assistant/Draft helper models from /v1/models
     )
     single_model_mode: bool = False
+    # What a per-model "hidden" flag does beyond removing it from model lists.
+    hidden_model_policy: str = "list_only"
 
     def get_model_dirs(self, base_path: Path) -> list[Path]:
         """
@@ -327,6 +354,7 @@ class ModelSettings:
             "model_fallback": self.model_fallback,
             "hide_helper_models": self.hide_helper_models,
             "single_model_mode": self.single_model_mode,
+            "hidden_model_policy": self.hidden_model_policy,
         }
 
     @classmethod
@@ -336,12 +364,16 @@ class ModelSettings:
         # Backward compatibility: migrate old model_dir to model_dirs
         if not model_dirs and data.get("model_dir"):
             model_dirs = [data["model_dir"]]
+        hidden_model_policy = data.get("hidden_model_policy", "list_only")
+        if hidden_model_policy not in HIDDEN_MODEL_POLICIES:
+            hidden_model_policy = "list_only"
         return cls(
             model_dirs=model_dirs,
             model_dir=data.get("model_dir"),
             model_fallback=data.get("model_fallback", False),
             hide_helper_models=data.get("hide_helper_models", False),
             single_model_mode=data.get("single_model_mode", False),
+            hidden_model_policy=hidden_model_policy,
         )
 
 
@@ -1758,29 +1790,11 @@ class GlobalSettings:
 
     def _save_data(self, data: dict[str, Any]) -> None:
         settings_file = self.base_path / "settings.json"
-        # Write to a temp file and rename so a crash or a concurrent
-        # writer can never leave a torn settings.json (same pattern as
-        # ModelSettingsManager._save). The rename also carries the temp
-        # file's 0o600 mode onto the destination. The temp name embeds the
-        # pid: with a shared name, two processes saving at once interleave
-        # inside the same temp file and the rename publishes the mix.
-        temp_file = settings_file.with_name(
-            f"{settings_file.name}.{os.getpid()}.tmp"
-        )
         try:
-            with os.fdopen(
-                os.open(temp_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
-                "w",
-                encoding="utf-8",
-            ) as f:
-                json.dump(data, f, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(temp_file, settings_file)
+            write_private_json(settings_file, data)
             logger.info(f"Saved settings to {settings_file}")
         except OSError as e:
             logger.error(f"Failed to save settings to {settings_file}: {e}")
-            temp_file.unlink(missing_ok=True)
             raise
 
     def save_cli_overrides(self, args: Any) -> list[str]:

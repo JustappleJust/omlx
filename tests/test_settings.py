@@ -425,6 +425,7 @@ class TestModelSettings:
             "model_fallback": False,
             "hide_helper_models": False,
             "single_model_mode": False,
+            "hidden_model_policy": "list_only",
         }
 
     def test_from_dict(self):
