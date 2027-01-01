@@ -60,7 +60,7 @@ def _post_embeddings(
     engine.embed = _embed
 
     @asynccontextmanager
-    async def _acquire(_model):
+    async def _acquire(_model, _http_request):
         yield engine
 
     state = ServerState()
